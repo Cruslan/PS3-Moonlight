@@ -561,29 +561,181 @@ cleanup:
     return result;
 }
 
+#define USRDIR_BASE_PATH "/dev_hdd0/game/MNLT00001/USRDIR"
+#define CERTS_BASE_PATH  "/dev_hdd0/game/MNLT00001/USRDIR/certs"
+
+/** Sanitize a host IP or hostname into a filesystem-safe directory identifier. */
+static int hv_build_host_id(const char *address, char *host_id, size_t host_id_size) {
+    if (!address || address[0] == '\0' || !host_id || host_id_size == 0) return -1;
+
+    size_t len = strlen(address);
+    if (len >= host_id_size) return -1;
+
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)address[i];
+        host_id[i] = isalnum(c) ? (char)c : '_';
+    }
+    host_id[len] = '\0';
+    return 0;
+}
+
+/** Construct isolated per-host directory and credential file paths under CERTS_BASE_PATH. */
+static int hv_build_host_paths(const char *address,
+                               char *host_id, size_t host_id_size,
+                               char *host_dir, size_t host_dir_size,
+                               char *cert_path, size_t cert_path_size,
+                               char *key_path, size_t key_path_size,
+                               char *id_path, size_t id_path_size,
+                               char *hash_path, size_t hash_path_size) {
+    if (hv_build_host_id(address, host_id, host_id_size) != 0) return -1;
+
+    if (snprintf(host_dir, host_dir_size, "%s/%s", CERTS_BASE_PATH, host_id) >= (int)host_dir_size) return -1;
+    if (snprintf(cert_path, cert_path_size, "%s/cert.pem", host_dir) >= (int)cert_path_size) return -1;
+    if (snprintf(key_path, key_path_size, "%s/key.pem", host_dir) >= (int)key_path_size) return -1;
+    if (snprintf(id_path, id_path_size, "%s/uniqueid.dat", host_dir) >= (int)id_path_size) return -1;
+    if (snprintf(hash_path, hash_path_size, "%s/server.sha256", host_dir) >= (int)hash_path_size) return -1;
+    return 0;
+}
+
+/** Check whether a regular file exists at the given path. */
+static int hv_file_exists(const char *path) {
+    struct stat st;
+    return (path && stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+}
+
+/** Copy a credential file byte-for-byte into an isolated per-host directory. */
+static int hv_copy_file(const char *src_path, const char *dst_path) {
+    FILE *src = fopen(src_path, "rb");
+    if (!src) return -1;
+
+    FILE *dst = fopen(dst_path, "wb");
+    if (!dst) {
+        fclose(src);
+        return -1;
+    }
+
+    unsigned char buf[1024];
+    size_t n;
+    int ok = 1;
+    while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {
+        if (fwrite(buf, 1, n, dst) != n) {
+            ok = 0;
+            break;
+        }
+    }
+    if (ferror(src)) ok = 0;
+
+    fclose(src);
+    if (fclose(dst) != 0) ok = 0;
+    if (!ok) {
+        unlink(dst_path);
+        return -1;
+    }
+    return 0;
+}
+
+/** Migrate legacy flat-directory credentials for an already paired host into CERTS_BASE_PATH/<host_id>. */
+static void hv_migrate_legacy_host(const char *host_id, const handshake_info_t *info, const char *id_path) {
+    if (hv_file_exists(info->server_cert_hash_path)) return;
+
+    char legacy_hash[256];
+    if (snprintf(legacy_hash, sizeof(legacy_hash), "%s/server-%s.sha256", USRDIR_BASE_PATH, host_id) >= (int)sizeof(legacy_hash)) {
+        return;
+    }
+    if (!hv_file_exists(legacy_hash)) return;
+
+    char legacy_cert[256], legacy_key[256], legacy_id[256];
+    snprintf(legacy_cert, sizeof(legacy_cert), "%s/cert.pem", USRDIR_BASE_PATH);
+    snprintf(legacy_key, sizeof(legacy_key), "%s/key.pem", USRDIR_BASE_PATH);
+    snprintf(legacy_id, sizeof(legacy_id), "%s/uniqueid.dat", USRDIR_BASE_PATH);
+
+    if (hv_file_exists(legacy_cert) && hv_file_exists(legacy_key) && hv_file_exists(legacy_id)) {
+        if (!hv_file_exists(info->client_cert_path)) hv_copy_file(legacy_cert, info->client_cert_path);
+        if (!hv_file_exists(info->client_key_path)) hv_copy_file(legacy_key, info->client_key_path);
+        if (!hv_file_exists(id_path)) hv_copy_file(legacy_id, id_path);
+        if (hv_copy_file(legacy_hash, info->server_cert_hash_path) == 0) {
+            NLOG("Migrated legacy pairing credentials for host '%s' into isolated folder.", host_id);
+        }
+    }
+}
+
+/** Return 1 if the host has a stored TLS server fingerprint (paired), 0 otherwise. */
+int hv_host_has_cert(const char *address) {
+    char host_id[64], host_dir[256], cert_path[256], key_path[256], id_path[256], hash_path[256];
+    if (hv_build_host_paths(address,
+                            host_id, sizeof(host_id),
+                            host_dir, sizeof(host_dir),
+                            cert_path, sizeof(cert_path),
+                            key_path, sizeof(key_path),
+                            id_path, sizeof(id_path),
+                            hash_path, sizeof(hash_path)) != 0) {
+        return 0;
+    }
+    if (hv_file_exists(hash_path)) return 1;
+
+    char legacy_hash[256];
+    if (snprintf(legacy_hash, sizeof(legacy_hash), "%s/server-%s.sha256", USRDIR_BASE_PATH, host_id) < (int)sizeof(legacy_hash) &&
+        hv_file_exists(legacy_hash)) {
+        return 1;
+    }
+    return 0;
+}
+
+/** Delete all per-host certificates, private keys, uniqueid, and directory for a removed host. */
+int hv_delete_host_credentials(const char *address) {
+    char host_id[64], host_dir[256], cert_path[256], key_path[256], id_path[256], hash_path[256];
+    if (hv_build_host_paths(address,
+                            host_id, sizeof(host_id),
+                            host_dir, sizeof(host_dir),
+                            cert_path, sizeof(cert_path),
+                            key_path, sizeof(key_path),
+                            id_path, sizeof(id_path),
+                            hash_path, sizeof(hash_path)) != 0) {
+        return -1;
+    }
+
+    unlink(cert_path);
+    unlink(key_path);
+    unlink(id_path);
+    unlink(hash_path);
+    rmdir(host_dir);
+
+    char legacy_hash[256];
+    if (snprintf(legacy_hash, sizeof(legacy_hash), "%s/server-%s.sha256", USRDIR_BASE_PATH, host_id) < (int)sizeof(legacy_hash)) {
+        unlink(legacy_hash);
+    }
+
+    NLOG("Deleted per-host credentials directory for '%s' (%s)", address, host_dir);
+    return 0;
+}
+
 int hv_init(handshake_info_t *info, const char *address) {
-    if (!info || !address) return -1;
+    if (!info || !address || address[0] == '\0') return -1;
     memset(info, 0, sizeof(*info));
     if (snprintf(info->address, sizeof(info->address), "%s", address) >=
         (int)sizeof(info->address)) return -1;
-    
-    const char *base_path = "/dev_hdd0/game/MNLT00001/USRDIR";
-    if (mkdir(base_path, 0700) != 0 && errno != EEXIST) return -1;
-    
-    snprintf(info->client_cert_path, sizeof(info->client_cert_path), "%s/cert.pem", base_path);
-    snprintf(info->client_key_path, sizeof(info->client_key_path), "%s/key.pem", base_path);
+
+    if (mkdir(USRDIR_BASE_PATH, 0700) != 0 && errno != EEXIST) return -1;
+    if (mkdir(CERTS_BASE_PATH, 0700) != 0 && errno != EEXIST) return -1;
 
     char host_id[sizeof(info->address)];
-    snprintf(host_id, sizeof(host_id), "%s", info->address);
-    for (size_t i = 0; host_id[i] != '\0'; i++) {
-        if (!isalnum((unsigned char)host_id[i])) host_id[i] = '_';
-    }
-    snprintf(info->server_cert_hash_path, sizeof(info->server_cert_hash_path),
-             "%s/server-%s.sha256", base_path, host_id);
-
+    char host_dir[256];
     char id_path[256];
-    snprintf(id_path, sizeof(id_path), "%s/uniqueid.dat", base_path);
-    
+    if (hv_build_host_paths(info->address,
+                            host_id, sizeof(host_id),
+                            host_dir, sizeof(host_dir),
+                            info->client_cert_path, sizeof(info->client_cert_path),
+                            info->client_key_path, sizeof(info->client_key_path),
+                            id_path, sizeof(id_path),
+                            info->server_cert_hash_path, sizeof(info->server_cert_hash_path)) != 0) {
+        return -1;
+    }
+
+    if (mkdir(host_dir, 0700) != 0 && errno != EEXIST) return -1;
+
+    // Migrate legacy shared-client + per-host SHA-256 credentials once if present
+    hv_migrate_legacy_host(host_id, info, id_path);
+
     int needs_new_id = 1;
     FILE *f = fopen(id_path, "rb");
     if (f) {
@@ -602,7 +754,7 @@ int hv_init(handshake_info_t *info, const char *address) {
 
         if (uuid_string_valid(info->unique_id)) {
             needs_new_id = 0;
-            NLOG("Loaded persistent unique_id: %s", info->unique_id);
+            NLOG("Loaded host unique_id (%s): %s", host_id, info->unique_id);
         }
     }
 
@@ -615,16 +767,16 @@ int hv_init(handshake_info_t *info, const char *address) {
         int write_ok = fwrite(info->unique_id, 1, id_length, f) == id_length;
         if (fclose(f) != 0) write_ok = 0;
         if (!write_ok) return -1;
-        NLOG("Saved new unique_id: %s", info->unique_id);
+        NLOG("Saved new host unique_id (%s): %s", host_id, info->unique_id);
     }
     
-    // Only regenerate if credentials don't exist
+    // Only regenerate per-host keypair if credentials don't exist in host_dir
     FILE *c1 = fopen(info->client_cert_path, "r");
     FILE *k1 = fopen(info->client_key_path, "r");
     if (c1 && k1) {
         fclose(c1);
         fclose(k1);
-        NLOG("Using existing persistent credentials.");
+        NLOG("Using existing per-host credentials (%s).", host_dir);
         return 0;
     }
     if (c1) fclose(c1);
@@ -1132,6 +1284,21 @@ int hv_get_server_info(handshake_info_t *info) {
         strncpy(info->server_app_version, "7.1.431.0", sizeof(info->server_app_version) - 1);
         NLOG("Using default appversion: %s", info->server_app_version);
     }
+
+    char *hostname = extract_xml(s.ptr, "hostname");
+    if (hostname) {
+        size_t out_idx = 0;
+        for (size_t i = 0; hostname[i] != '\0' && out_idx < sizeof(info->server_hostname) - 1; i++) {
+            unsigned char ch = (unsigned char)hostname[i];
+            if (ch >= 0x20 && ch != 0x7F) {
+                info->server_hostname[out_idx++] = (char)ch;
+            }
+        }
+        info->server_hostname[out_idx] = '\0';
+        free(hostname);
+        NLOG("Server hostname: %s", info->server_hostname);
+    }
+
     free(s.ptr);
     return 0;
 }

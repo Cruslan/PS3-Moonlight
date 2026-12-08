@@ -5,7 +5,8 @@ PlayStation 3 client for Moonlight Game Streaming protocol (NVIDIA Shield / Suns
 
 ## Key Subsystems
 - **`src/main.c`**: Application lifecycle, thread initialization, network initialization.
-- **`src/ui.c`**: Interface rendering using tiny3d, settings persistence (`config.ini`), OSK integration, telemetry HUD overlay.
+- **`src/ui.c`**: Interface rendering using tiny3d, multi-host profile management (`UI_STATE_HOSTS`) and settings persistence (`config.ini`), OSK integration, telemetry HUD overlay.
+- **`src/handshake.c`**: Sunshine/GameStream HTTP/HTTPS pairing and launch protocol, `/serverinfo` metadata (`appversion`, `hostname`), and isolated per-host certificate/key management under `/dev_hdd0/game/MNLT00001/USRDIR/certs/<host_id>/`.
 - **`src/video.c`**: H.264 video decoding using hardware VDEC (AVC Level 4.1/4.2), frame buffer management, RSX texture mapping, upscaling and frame presentation.
 - **`src/input.c`**: Controller, mouse, and keyboard input polling and mapping to Moonlight protocol.
 - **`src/audio.c`**: Opus audio decoding and low-latency PS3 hardware audio output.
@@ -41,6 +42,7 @@ PlayStation 3 client for Moonlight Game Streaming protocol (NVIDIA Shield / Suns
      - Persisted in `config.ini` as `aspect_ratio=0/1`, `res_16_9=0/1`, `res_4_3=0/1`, `scaling_mode=0/1`, `overscan_16_9_x/y=0..15`, `overscan_4_3_x/y=0..15`.
      - **Per-Mode X/Y Overscan & UI Safe Area**: `16:9` and `4:3` display modes maintain independent X/Y overscan percentages (`0%`–`15%`, even-aligned via `ui_get_safe_rect`). Both video output (`src/video.c` using `pixel_dar`/`safe_dar` aspect preservation and `Overscan Bilinear Fit` when scaling >= 85% of source to prevent 4-Tap Box text softening) and all Tiny3D UI elements / stats HUD (`src/ui.c` `UX`/`UY` safe-area mapping) conform to the calibrated safe rectangle.
      - **Multi-Controller & Rumble (`src/input.c`, `src/connection.c`)**: DualShock 3 face buttons map by physical layout (`BTN_CROSS` -> `A_FLAG`, `BTN_CIRCLE` -> `B_FLAG`, `BTN_SQUARE` -> `X_FLAG`, `BTN_TRIANGLE` -> `Y_FLAG`). `InputThread` polls all 7 PS3 pad ports (`MAX_PORT_NUM`), tracks per-port arrival/disconnect masks (`LiSendControllerArrivalEvent` / `LiSendMultiControllerEvent`), aggregates `g_pad_state` across active ports for menus/exit combo, and applies queued `cb_rumble` actuator updates via `ioPadSetActDirect` with automatic motor zeroing on stream disconnect.
+     - **Multi-Host Profiles & Per-Host Cert Isolation (`src/ui.c`, `src/handshake.c`, `src/main.c`)**: Stores up to `MAX_HOSTS` (16) host addresses/labels (`host_0..host_15`, `host_0_name..`, `active_host`, with legacy `host_ip` migration) alongside shared global stream settings in `config.ini`. Main menu displays a read-only `Active Host` status banner above `MANAGE HOSTS`, `CONNECT / PAIR`, and `CONFIGURE STREAM SETTINGS`, and `UI_STATE_HOSTS` (`Manage Hosts`) provides Add/Edit/Select/Delete with confirmation. Each host keeps isolated `cert.pem`, `key.pem`, `uniqueid.dat`, and `server.sha256` inside `/dev_hdd0/game/MNLT00001/USRDIR/certs/<host_id>/` (migrating legacy flat `server-<host_id>.sha256` pairings automatically and purging the host folder via `hv_delete_host_credentials` on deletion). `/serverinfo` `<hostname>` updates the host label automatically.
      - Real-time telemetry HUD displays active stream input, display output, and active scaling engine status.
      - **Granular FPS Telemetry Pipeline**:
        - `Stream In`: Measures raw decode units entering from network (`ps3_video_submit_decode_unit`).

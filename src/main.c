@@ -164,7 +164,14 @@ int main(int argc, char **argv) {
   
   while (ui_is_running()) {
     if (ui_get_state() == UI_STATE_PAIRING) {
-      const char *pcIp = ui_get_target_ip();
+      char pcIp[64];
+      snprintf(pcIp, sizeof(pcIp), "%s", ui_get_target_ip());
+      if (pcIp[0] == '\0') {
+        NLOG("H: No active host configured.");
+        ui_push_log("Please add a Sunshine host first.");
+        ui_set_state(UI_STATE_IP_ENTRY);
+        continue;
+      }
       NLOG("Attempting to connect to: %s", pcIp);
 
       ui_set_pairing_pin("");
@@ -220,6 +227,8 @@ int main(int argc, char **argv) {
       if (hv_get_server_info(&hinfo) != 0) {
         if (ui_get_state() == UI_STATE_IP_ENTRY) continue;
         strncpy(hinfo.server_app_version, "7.1.431.0", sizeof(hinfo.server_app_version) - 1);
+      } else if (hinfo.server_hostname[0] != '\0') {
+        ui_set_host_label(pcIp, hinfo.server_hostname);
       }
 
       if (ui_get_state() == UI_STATE_IP_ENTRY) continue;

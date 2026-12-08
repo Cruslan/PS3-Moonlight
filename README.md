@@ -24,7 +24,8 @@ Moonlight PS3 is an open-source PlayStation 3 client for NVIDIA GameStream and S
   - **Universal Keyboard Translation**: Accurate Win32 Virtual Key (VK) mapping for standard US layout keyboards (A-Z, 0-9, F1-F12, navigation cluster, arrows, numpad, and punctuation) with discrete modifier tracking (Ctrl, Shift, Alt, Meta/Win).
 - **Interactive Host Game & Application Selection Menu**: Automatically queries and parses `/applist` XML from your Sunshine/GameStream server, displaying all available host games and applications in a scrollable Material UI list with active selection highlight, index counter `[ X / Y ]`, and one-click launching.
 - **Native PS3 GameOS System Dialogs**: Official `<sysutil/msg.h>` pop-up confirmation modals ("Do you want to quit Moonlight and return to the PS3 XMB?") preventing accidental exits.
-- **Persistent Configuration Engine**: Automatically saves and restores Sunshine Host IP, target FPS (30/60), bitrate (2.5, 5.0, 10.0, 12.5, 15.0 Mbps), scaling mode (Adaptive Shader / Legacy), mouse mode (Game/Desktop), RSX VSync mode, HUD stats visibility, and verbose logging across console reboots in `/dev_hdd0/game/MNLT00001/USRDIR/config.ini`.
+- **Multi-Host Management & Per-Host Certificate Isolation**: Supports up to 16 saved Sunshine/GameStream hosts with an **Active Host** status readout on the main menu, a dedicated **Manage Hosts** submenu (`Add`, `Edit`, `Select`, `Delete` with confirmation), automatic server `<hostname>` labeling from `/serverinfo`, and isolated per-host keys/certificates stored under `/dev_hdd0/game/MNLT00001/USRDIR/certs/<host_id>/` (automatically purged when a host is deleted).
+- **Persistent Configuration Engine**: Automatically saves and restores saved hosts (`host_0..host_15`, `active_host`), global target FPS (30/60), bitrate (2.5, 5.0, 10.0, 12.5, 15.0 Mbps), scaling mode (Adaptive Shader / Legacy), mouse mode (Game/Desktop), RSX VSync mode, HUD stats visibility, and verbose logging across console reboots in `/dev_hdd0/game/MNLT00001/USRDIR/config.ini`.
 - **High-Fidelity FreeType 2 Font Rendering**: Dynamically loads official PlayStation 3 console vector fonts (`SCE-PS3-RD-R-LATIN.TTF`, `SCE-PS3-SR-R-LATIN.TTF`) from `/dev_flash/data/font/` with subpixel anti-aliasing, accompanied by custom procedural vector PlayStation button glyphs (Cross ✕, Circle ◯, Triangle △, Square ◻, D-Pad ↕).
 - **Zero-Overhead RSX Hardware VSync & Telemetry HUD**: Flexible flip mode configuration (`GCM_FLIP_VSYNC` for tear-free 60Hz or `GCM_FLIP_HSYNC` for ultra-low latency) paired with an on-screen Performance Stats HUD that introduces zero CPU/GPU overhead when disabled.
 - **Universal NPDRM Retail Package Build Pipeline**: Native `ppu-strip`, `sprxlinker`, and `make_self_npdrm` integration generating retail-signed standalone PKG files compatible with both RPCS3 emulator and physical PS3 consoles (CFW / HEN).
@@ -100,9 +101,9 @@ Upon completion, the build outputs the standalone signed package in the `build/`
 1. Copy the generated `moonlight-ps3-*.pkg` file to the root of a FAT32-formatted USB drive.
 2. Plug the USB drive into your jailbroken PlayStation 3 console (running CFW or PS3HEN).
 3. On the PS3 XMB, navigate to **Game > Package Manager > Install Package Files > Standard** and select the package to install.
-4. Launch **Moonlight PS3** from your XMB Game column.
-5. Select the **Host IP** row and enter your Sunshine/GameStream host PC's IP address using the native PS3 On-Screen Keyboard.
-6. Select **Connect / Pair to Host**. A dedicated modal will display a 4-digit PIN.
+4. Launch **Moonlight PS3** from your XMB Network column.
+5. Open **Manage Hosts** to add, edit, delete, or switch between up to 16 saved Sunshine/GameStream host PCs using the native PS3 On-Screen Keyboard (your selected PC appears on the **Active Host** status line).
+6. Select **Connect / Pair to Host** (or press **Start**). If the host is not yet paired, a dedicated modal will display a 4-digit PIN.
 7. Open the Sunshine Web UI on your PC, navigate to the **PIN** tab, and enter the 4-digit PIN shown on your PS3 screen to authorize the connection.
 8. Once paired, browse and launch your host games or desktop from the interactive App List menu!
 

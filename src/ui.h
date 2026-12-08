@@ -6,12 +6,17 @@
 
 enum {
     UI_STATE_IP_ENTRY,
+    UI_STATE_HOSTS,
     UI_STATE_SETTINGS,
     UI_STATE_PAIRING,
     UI_STATE_APPLIST,
     UI_STATE_STREAMING,
     UI_STATE_ERROR
 };
+
+#define MAX_HOSTS     16
+#define HOST_ADDR_LEN 64
+#define HOST_NAME_LEN 64
 
 void ui_init(int width, int height, int is_4_3);
 void ui_push_log(const char *msg);
@@ -28,6 +33,7 @@ void ui_shutdown();
 void ui_open_osk(void);
 void ui_open_exit_dialog(void);
 void ui_set_target_ip(const char *ip);
+void ui_set_host_label(const char *address, const char *label);
 int ui_get_vsync();
 int ui_get_show_stats();
 int ui_get_verbose();

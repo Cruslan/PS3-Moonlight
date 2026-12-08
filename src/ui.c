@@ -48,9 +48,20 @@ static volatile int ui_state = UI_STATE_IP_ENTRY;
 #define UY(y) (ui_safe_y + ((float)(y) * scale_y))
 #define SF(s) ((u32)(((float)(s) * scale_font < 8.0f) ? 8.0f : ((float)(s) * scale_font)))
 
-// Host IP state
+// Host list and active IP state
+typedef struct {
+    char address[HOST_ADDR_LEN];
+    char name[HOST_NAME_LEN];
+    uint8_t paired;
+} ps3_host_entry_t;
+
+static ps3_host_entry_t host_list[MAX_HOSTS];
+static int host_count = 0;
+static int active_host_idx = 0;
+static int selected_host_idx = 0;
+
 static int ip_octets[4] = {192, 168, 1, 1};
-static char target_ip_str[64] = "192.168.1.1";
+static char target_ip_str[64] = "";
 
 // Video and stream preferences
 static int ui_fps = 60;
@@ -71,7 +82,7 @@ static int ui_vsync = 1; // Default: VSync ON (1)
 
 // Navigation item counts for Main Menu and Settings Submenu
 #define MAIN_MENU_ITEM_COUNT 3
-static int active_main_item = 0; // 0: Sunshine Host IP, 1: Configure Settings, 2: Connect/Pair
+static int active_main_item = 0; // 0: Manage Hosts, 1: Connect/Pair, 2: Configure Settings
 
 #define SETTINGS_ITEM_COUNT 11
 static int active_settings_item = 0; // 0: FPS, 1: Bitrate, 2: Stream Res, 3: Scaling Engine, 4: Overscan X, 5: Overscan Y, 6: Mouse, 7: VSync, 8: Stats, 9: Verbose, 10: Back
@@ -299,39 +310,227 @@ void ui_reset_app_selection(void) {
     app_selection_confirmed = 0;
 }
 
-void ui_set_target_ip(const char *str) {
-    if (!str || !*str) return;
+/** Trim leading and trailing ASCII whitespace in-place. */
+static void trim_whitespace(char *s) {
+    if (!s) return;
+    char *start = s;
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') start++;
+    if (start != s) memmove(s, start, strlen(start) + 1);
+
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        s[--len] = '\0';
+    }
+}
+
+/** Case-insensitive ASCII string comparison independent of locale/POSIX headers. */
+static int ascii_strcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        a++;
+        b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+/** Synchronize cached target_ip_str and ip_octets with the currently active host. */
+static void sync_active_host_ip(void) {
+    if (host_count <= 0) {
+        active_host_idx = 0;
+        target_ip_str[0] = '\0';
+        return;
+    }
+    if (active_host_idx < 0 || active_host_idx >= host_count) {
+        active_host_idx = 0;
+    }
+
+    const char *addr = host_list[active_host_idx].address;
+    snprintf(target_ip_str, sizeof(target_ip_str), "%.63s", addr);
+
     int o[4];
-    if (sscanf(str, "%d.%d.%d.%d", &o[0], &o[1], &o[2], &o[3]) == 4) {
+    if (sscanf(addr, "%d.%d.%d.%d", &o[0], &o[1], &o[2], &o[3]) == 4) {
         for (int i = 0; i < 4; i++) {
             if (o[i] >= 0 && o[i] <= 255) {
                 ip_octets[i] = o[i];
             }
         }
-        snprintf(target_ip_str, sizeof(target_ip_str), "%d.%d.%d.%d", 
-                 ip_octets[0], ip_octets[1], ip_octets[2], ip_octets[3]);
+    }
+}
+
+/** Refresh cached pairing-certificate badge status for all saved hosts. */
+static void refresh_host_paired_flags(void) {
+    for (int i = 0; i < host_count; i++) {
+        host_list[i].paired = (uint8_t)hv_host_has_cert(host_list[i].address);
+    }
+}
+
+/** Find host index by address (case-insensitive), or return -1 if absent. */
+static int find_host_by_address(const char *address) {
+    if (!address || address[0] == '\0') return -1;
+    for (int i = 0; i < host_count; i++) {
+        if (ascii_strcasecmp(host_list[i].address, address) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/** Format a compact display label for a host entry (e.g. "PC-Name (192.168.1.50)"). */
+static void format_host_display(const ps3_host_entry_t *entry, char *out, size_t out_size) {
+    if (!entry || !out || out_size == 0) return;
+    if (entry->name[0] != '\0' && ascii_strcasecmp(entry->name, entry->address) != 0) {
+        snprintf(out, out_size, "%s (%s)", entry->name, entry->address);
     } else {
-        strncpy(target_ip_str, str, sizeof(target_ip_str) - 1);
-        target_ip_str[sizeof(target_ip_str) - 1] = '\0';
+        snprintf(out, out_size, "%s", entry->address);
+    }
+}
+
+/** Add a new host entry (or select existing duplicate) and return its index, or -1 on error. */
+static int add_host_entry(const char *raw_address, const char *raw_name) {
+    char addr[HOST_ADDR_LEN];
+    if (!raw_address) return -1;
+    snprintf(addr, sizeof(addr), "%s", raw_address);
+    trim_whitespace(addr);
+    if (addr[0] == '\0') return -1;
+
+    int existing = find_host_by_address(addr);
+    if (existing >= 0) {
+        if (raw_name && raw_name[0] != '\0') {
+            snprintf(host_list[existing].name, sizeof(host_list[existing].name), "%s", raw_name);
+            trim_whitespace(host_list[existing].name);
+        }
+        host_list[existing].paired = (uint8_t)hv_host_has_cert(host_list[existing].address);
+        active_host_idx = existing;
+        selected_host_idx = existing;
+        sync_active_host_ip();
+        return existing;
+    }
+
+    if (host_count >= MAX_HOSTS) {
+        ui_push_log("Host list is full (max 16 hosts).");
+        return -1;
+    }
+
+    int idx = host_count++;
+    memset(&host_list[idx], 0, sizeof(host_list[idx]));
+    snprintf(host_list[idx].address, sizeof(host_list[idx].address), "%s", addr);
+    if (raw_name && raw_name[0] != '\0') {
+        snprintf(host_list[idx].name, sizeof(host_list[idx].name), "%s", raw_name);
+        trim_whitespace(host_list[idx].name);
+    }
+    host_list[idx].paired = (uint8_t)hv_host_has_cert(host_list[idx].address);
+
+    active_host_idx = idx;
+    selected_host_idx = idx;
+    sync_active_host_ip();
+    return idx;
+}
+
+/** Update an existing host's address, cleaning up stale credentials if the address changed. */
+static int update_host_entry(int idx, const char *raw_address) {
+    if (idx < 0 || idx >= host_count || !raw_address) return -1;
+
+    char addr[HOST_ADDR_LEN];
+    snprintf(addr, sizeof(addr), "%s", raw_address);
+    trim_whitespace(addr);
+    if (addr[0] == '\0') return -1;
+
+    int dup = find_host_by_address(addr);
+    if (dup >= 0 && dup != idx) {
+        ui_push_log("Duplicate host address already exists in list.");
+        return -1;
+    }
+
+    if (ascii_strcasecmp(host_list[idx].address, addr) != 0) {
+        hv_delete_host_credentials(host_list[idx].address);
+        snprintf(host_list[idx].address, sizeof(host_list[idx].address), "%s", addr);
+        host_list[idx].name[0] = '\0';
+        host_list[idx].paired = (uint8_t)hv_host_has_cert(host_list[idx].address);
+    }
+    sync_active_host_ip();
+    return 0;
+}
+
+/** Delete a host entry and remove its isolated per-host keys and certificates. */
+static void delete_host_entry(int idx) {
+    if (idx < 0 || idx >= host_count) return;
+
+    hv_delete_host_credentials(host_list[idx].address);
+
+    for (int i = idx; i < host_count - 1; i++) {
+        host_list[i] = host_list[i + 1];
+    }
+    host_count--;
+    memset(&host_list[host_count], 0, sizeof(host_list[host_count]));
+
+    if (host_count == 0) {
+        active_host_idx = 0;
+        selected_host_idx = 0;
+    } else {
+        if (active_host_idx == idx) {
+            active_host_idx = (idx < host_count) ? idx : (host_count - 1);
+        } else if (active_host_idx > idx) {
+            active_host_idx--;
+        }
+        if (selected_host_idx >= host_count) {
+            selected_host_idx = host_count - 1;
+        }
+    }
+
+    sync_active_host_ip();
+    ui_save_settings();
+}
+
+void ui_set_target_ip(const char *str) {
+    if (!str || !*str) return;
+    if (host_count == 0) {
+        add_host_entry(str, NULL);
+    } else {
+        update_host_entry(active_host_idx, str);
+    }
+}
+
+static void ui_set_host_label_dirty(void);
+
+void ui_set_host_label(const char *address, const char *label) {
+    if (!address || !label || label[0] == '\0') return;
+    int idx = find_host_by_address(address);
+    if (idx < 0) return;
+
+    char clean_label[HOST_NAME_LEN];
+    snprintf(clean_label, sizeof(clean_label), "%s", label);
+    trim_whitespace(clean_label);
+    if (clean_label[0] == '\0') return;
+
+    int paired_now = hv_host_has_cert(host_list[idx].address);
+    int changed = (strcmp(host_list[idx].name, clean_label) != 0);
+    host_list[idx].paired = (uint8_t)paired_now;
+
+    if (changed) {
+        snprintf(host_list[idx].name, sizeof(host_list[idx].name), "%s", clean_label);
+        ui_set_host_label_dirty();
     }
 }
 
 const char* ui_get_target_ip() {
-    if (target_ip_str[0] == '\0') {
-        snprintf(target_ip_str, sizeof(target_ip_str), "%d.%d.%d.%d", 
-                 ip_octets[0], ip_octets[1], ip_octets[2], ip_octets[3]);
-    }
+    sync_active_host_ip();
     return target_ip_str;
 }
 
 /* Settings dirty tracking and deferred debounced save (prevents I/O stutter on rapid menu clicks) */
-static int ui_settings_dirty = 0;
-static u64 ui_settings_dirty_time = 0;
+static volatile int ui_settings_dirty = 0;
+static volatile u64 ui_settings_dirty_time = 0;
 #define SETTINGS_DEBOUNCE_US 1500000ULL /* 1.5 seconds debounce */
 
 static inline void mark_settings_dirty(void) {
-    ui_settings_dirty = 1;
     ui_settings_dirty_time = sysGetSystemTime();
+    ui_settings_dirty = 1;
+}
+
+static void ui_set_host_label_dirty(void) {
+    mark_settings_dirty();
 }
 
 void ui_flush_settings_if_dirty(void) {
@@ -356,8 +555,19 @@ void ui_save_settings(void) {
         f = fopen("config.ini", "w");
     }
     if (f) {
+        sync_active_host_ip();
         fprintf(f, "# PS3-Moonlight Configuration File\n");
-        fprintf(f, "host_ip=%s\n", target_ip_str);
+        fprintf(f, "host_count=%d\n", host_count);
+        fprintf(f, "active_host=%d\n", active_host_idx);
+        for (int i = 0; i < host_count; i++) {
+            fprintf(f, "host_%d=%s\n", i, host_list[i].address);
+            if (host_list[i].name[0] != '\0') {
+                fprintf(f, "host_%d_name=%s\n", i, host_list[i].name);
+            }
+        }
+        if (target_ip_str[0] != '\0') {
+            fprintf(f, "host_ip=%s\n", target_ip_str);
+        }
         fprintf(f, "fps=%d\n", ui_fps);
         fprintf(f, "bitrate_idx=%d\n", ui_bitrate_idx);
         fprintf(f, "mouse_mode=%d\n", ui_mouse_mode);
@@ -395,77 +605,105 @@ void ui_load_settings(void) {
     int explicit_scaling_mode_found = 0;
     int legacy_scaling_val = -1;
     int legacy_upscaler_val = -1;
-    
-    char line[128];
+    char loaded_addrs[MAX_HOSTS][HOST_ADDR_LEN];
+    char loaded_names[MAX_HOSTS][HOST_NAME_LEN];
+    char legacy_host_ip[HOST_ADDR_LEN] = {0};
+    int loaded_active_host = 0;
+    memset(loaded_addrs, 0, sizeof(loaded_addrs));
+    memset(loaded_names, 0, sizeof(loaded_names));
+
+    char line[256];
     while (fgets(line, sizeof(line), f)) {
         char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '#' || *p == ';' || *p == '\0' || *p == '\r' || *p == '\n') continue;
-        
-        char *end = p + strlen(p) - 1;
-        while (end >= p && (*end == '\r' || *end == '\n' || *end == ' ' || *end == '\t')) {
-            *end = '\0';
-            end--;
-        }
-        
-        char key[64] = {0};
-        char val[64] = {0};
-        if (sscanf(p, "%63[^=]=%63s", key, val) == 2) {
-            // Trim trailing spaces from key
-            char *k_end = key + strlen(key) - 1;
-            while (k_end >= key && (*k_end == ' ' || *k_end == '\t')) {
-                *k_end = '\0';
-                k_end--;
-            }
-            // Trim leading spaces from val
-            char *v_start = val;
-            while (*v_start == ' ' || *v_start == '\t') v_start++;
+        trim_whitespace(p);
+        if (*p == '#' || *p == ';' || *p == '\0') continue;
 
-            if (strcmp(key, "host_ip") == 0 || strcmp(key, "ip") == 0) {
-                if (v_start[0] != '\0') {
-                    ui_set_target_ip(v_start);
-                }
-            } else if (strcmp(key, "fps") == 0) {
-                int v = atoi(v_start);
-                if (v == 30 || v == 60) ui_fps = v;
-            } else if (strcmp(key, "bitrate_idx") == 0) {
-                int v = atoi(v_start);
-                if (v >= 0 && v < NUM_BITRATE_OPTIONS) ui_bitrate_idx = v;
-            } else if (strcmp(key, "mouse_mode") == 0) {
-                int v = atoi(v_start);
-                if (v == 0 || v == 1) ui_mouse_mode = v;
-            } else if (strcmp(key, "vsync") == 0) {
-                ui_vsync = (atoi(v_start) != 0);
-            } else if (strcmp(key, "stats") == 0) {
-                show_stats = (atoi(v_start) != 0);
-            } else if (strcmp(key, "verbose") == 0) {
-                ui_verbose = (atoi(v_start) != 0);
-            } else if (strcmp(key, "res_16_9") == 0) {
-                int v = atoi(v_start);
-                ui_stream_res_16_9_idx = (v == 1) ? 1 : 0;
-            } else if (strcmp(key, "res_4_3") == 0) {
-                int v = atoi(v_start);
-                ui_stream_res_4_3_idx = (v == 1) ? 1 : 0;
-            } else if (strcmp(key, "scaling_mode") == 0) {
-                int v = atoi(v_start);
-                ui_scaling_mode = (v != 0) ? SCALING_MODE_LEGACY : SCALING_MODE_SHADER;
-                explicit_scaling_mode_found = 1;
-            } else if (strcmp(key, "overscan_16_9_x") == 0) {
-                ui_overscan_16_9_x = clamp_overscan(atoi(v_start));
-            } else if (strcmp(key, "overscan_16_9_y") == 0) {
-                ui_overscan_16_9_y = clamp_overscan(atoi(v_start));
-            } else if (strcmp(key, "overscan_4_3_x") == 0) {
-                ui_overscan_4_3_x = clamp_overscan(atoi(v_start));
-            } else if (strcmp(key, "overscan_4_3_y") == 0) {
-                ui_overscan_4_3_y = clamp_overscan(atoi(v_start));
-            } else if (strcmp(key, "scaling") == 0) {
-                legacy_scaling_val = atoi(v_start);
-            } else if (strcmp(key, "upscaler") == 0) {
-                legacy_upscaler_val = atoi(v_start);
+        char *eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = '\0';
+
+        char *key = p;
+        char *v_start = eq + 1;
+        trim_whitespace(key);
+        trim_whitespace(v_start);
+        if (key[0] == '\0' || v_start[0] == '\0') continue;
+
+        int hidx = -1;
+        int consumed = 0;
+        if (sscanf(key, "host_%d_name%n", &hidx, &consumed) == 1 && key[consumed] == '\0') {
+            if (hidx >= 0 && hidx < MAX_HOSTS) {
+                snprintf(loaded_names[hidx], sizeof(loaded_names[hidx]), "%s", v_start);
             }
+        } else if (sscanf(key, "host_%d%n", &hidx, &consumed) == 1 && key[consumed] == '\0') {
+            if (hidx >= 0 && hidx < MAX_HOSTS) {
+                snprintf(loaded_addrs[hidx], sizeof(loaded_addrs[hidx]), "%s", v_start);
+            }
+        } else if (strcmp(key, "active_host") == 0) {
+            loaded_active_host = atoi(v_start);
+        } else if (strcmp(key, "host_ip") == 0 || strcmp(key, "ip") == 0) {
+            snprintf(legacy_host_ip, sizeof(legacy_host_ip), "%s", v_start);
+        } else if (strcmp(key, "fps") == 0) {
+            int v = atoi(v_start);
+            if (v == 30 || v == 60) ui_fps = v;
+        } else if (strcmp(key, "bitrate_idx") == 0) {
+            int v = atoi(v_start);
+            if (v >= 0 && v < NUM_BITRATE_OPTIONS) ui_bitrate_idx = v;
+        } else if (strcmp(key, "mouse_mode") == 0) {
+            int v = atoi(v_start);
+            if (v == 0 || v == 1) ui_mouse_mode = v;
+        } else if (strcmp(key, "vsync") == 0) {
+            ui_vsync = (atoi(v_start) != 0);
+        } else if (strcmp(key, "stats") == 0) {
+            show_stats = (atoi(v_start) != 0);
+        } else if (strcmp(key, "verbose") == 0) {
+            ui_verbose = (atoi(v_start) != 0);
+        } else if (strcmp(key, "res_16_9") == 0) {
+            int v = atoi(v_start);
+            ui_stream_res_16_9_idx = (v == 1) ? 1 : 0;
+        } else if (strcmp(key, "res_4_3") == 0) {
+            int v = atoi(v_start);
+            ui_stream_res_4_3_idx = (v == 1) ? 1 : 0;
+        } else if (strcmp(key, "scaling_mode") == 0) {
+            int v = atoi(v_start);
+            ui_scaling_mode = (v != 0) ? SCALING_MODE_LEGACY : SCALING_MODE_SHADER;
+            explicit_scaling_mode_found = 1;
+        } else if (strcmp(key, "overscan_16_9_x") == 0) {
+            ui_overscan_16_9_x = clamp_overscan(atoi(v_start));
+        } else if (strcmp(key, "overscan_16_9_y") == 0) {
+            ui_overscan_16_9_y = clamp_overscan(atoi(v_start));
+        } else if (strcmp(key, "overscan_4_3_x") == 0) {
+            ui_overscan_4_3_x = clamp_overscan(atoi(v_start));
+        } else if (strcmp(key, "overscan_4_3_y") == 0) {
+            ui_overscan_4_3_y = clamp_overscan(atoi(v_start));
+        } else if (strcmp(key, "scaling") == 0) {
+            legacy_scaling_val = atoi(v_start);
+        } else if (strcmp(key, "upscaler") == 0) {
+            legacy_upscaler_val = atoi(v_start);
         }
     }
     fclose(f);
+
+    host_count = 0;
+    memset(host_list, 0, sizeof(host_list));
+    int mapped_active = 0;
+    for (int i = 0; i < MAX_HOSTS; i++) {
+        if (loaded_addrs[i][0] != '\0') {
+            int inserted = add_host_entry(loaded_addrs[i], loaded_names[i]);
+            if (inserted >= 0 && i == loaded_active_host) {
+                mapped_active = inserted;
+            }
+        }
+    }
+    if (host_count == 0 && legacy_host_ip[0] != '\0') {
+        add_host_entry(legacy_host_ip, NULL);
+        mapped_active = 0;
+    }
+    if (host_count > 0) {
+        active_host_idx = (mapped_active >= 0 && mapped_active < host_count) ? mapped_active : 0;
+        selected_host_idx = active_host_idx;
+        refresh_host_paired_flags();
+    }
+    sync_active_host_ip();
     
     // Fallback logic for legacy keys ONLY IF modern "scaling_mode" was NOT explicitly in config:
     if (!explicit_scaling_mode_found) {
@@ -503,6 +741,14 @@ static void utf16_to_ascii(char *dst, const u16 *src, int max_len) {
     dst[i] = 0;
 }
 
+enum {
+    OSK_ACTION_ADD_HOST = 0,
+    OSK_ACTION_EDIT_HOST = 1
+};
+
+static int osk_action = OSK_ACTION_ADD_HOST;
+static int osk_target_host_idx = -1;
+
 static void ui_osk_callback(u64 status, u64 param, void *usrdata) {
     (void)param;
     (void)usrdata;
@@ -518,11 +764,27 @@ static void ui_osk_callback(u64 status, u64 param, void *usrdata) {
         if (ret_param.res == OSK_OK) {
             char entered_text[64];
             utf16_to_ascii(entered_text, osk_output, sizeof(entered_text));
-            ui_set_target_ip(entered_text);
-            ui_save_settings();
-            char log_msg[96];
-            snprintf(log_msg, sizeof(log_msg), "Host saved: %s", target_ip_str);
-            ui_push_log(log_msg);
+            trim_whitespace(entered_text);
+
+            if (entered_text[0] == '\0') {
+                ui_push_log("Host address cannot be empty.");
+            } else if (osk_action == OSK_ACTION_EDIT_HOST &&
+                       osk_target_host_idx >= 0 && osk_target_host_idx < host_count) {
+                if (update_host_entry(osk_target_host_idx, entered_text) == 0) {
+                    ui_save_settings();
+                    char log_msg[96];
+                    snprintf(log_msg, sizeof(log_msg), "Host updated: %s", entered_text);
+                    ui_push_log(log_msg);
+                }
+            } else {
+                int idx = add_host_entry(entered_text, NULL);
+                if (idx >= 0) {
+                    ui_save_settings();
+                    char log_msg[96];
+                    snprintf(log_msg, sizeof(log_msg), "Host saved: %s", host_list[idx].address);
+                    ui_push_log(log_msg);
+                }
+            }
         } else {
             ui_push_log("OSK: Finished");
         }
@@ -541,9 +803,16 @@ static void ui_osk_callback(u64 status, u64 param, void *usrdata) {
     }
 }
 
-void ui_open_osk(void) {
+static void ui_open_osk_host(int action, int host_idx) {
     if (osk_active) return;
-    
+    if (action == OSK_ACTION_ADD_HOST && host_count >= MAX_HOSTS) {
+        ui_push_log("Host list is full (max 16 hosts).");
+        return;
+    }
+    if (action == OSK_ACTION_EDIT_HOST && (host_idx < 0 || host_idx >= host_count)) {
+        return;
+    }
+
     // Allocate 4MB memory container required by GameOS OSK service
     if (sysMemContainerCreate(&osk_container, 4 * 1024 * 1024) != 0) {
         ui_push_log("OSK Error: Memory container allocation failed");
@@ -551,6 +820,8 @@ void ui_open_osk(void) {
     }
     osk_container_created = 1;
     osk_active = 1;
+    osk_action = action;
+    osk_target_host_idx = host_idx;
     
     oskParam param;
     memset(&param, 0, sizeof(oskParam));
@@ -561,9 +832,13 @@ void ui_open_osk(void) {
     param.controlPoint.y = 0.0f;
     param.prohibitFlags = 0;
 
-    ui_get_target_ip();
-    ascii_to_utf16(osk_title, "Enter Sunshine Host IP / Address", 64);
-    ascii_to_utf16(osk_initial, target_ip_str, 64);
+    if (action == OSK_ACTION_EDIT_HOST) {
+        ascii_to_utf16(osk_title, "Edit Sunshine Host IP / Hostname", 64);
+        ascii_to_utf16(osk_initial, host_list[host_idx].address, 64);
+    } else {
+        ascii_to_utf16(osk_title, "Add Sunshine Host IP / Hostname", 64);
+        ascii_to_utf16(osk_initial, "", 64);
+    }
 
     oskInputFieldInfo input_info;
     memset(&input_info, 0, sizeof(oskInputFieldInfo));
@@ -582,26 +857,75 @@ void ui_open_osk(void) {
     }
 }
 
-// Native PS3 Message Dialog (Confirmation Pop-up)
+void ui_open_osk(void) {
+    if (host_count > 0) {
+        ui_open_osk_host(OSK_ACTION_EDIT_HOST, active_host_idx);
+    } else {
+        ui_open_osk_host(OSK_ACTION_ADD_HOST, -1);
+    }
+}
+
+// Native PS3 Message Dialog (Exit & Host Deletion Confirmation Pop-ups)
+enum {
+    MSG_ACTION_EXIT_XMB = 0,
+    MSG_ACTION_DELETE_HOST = 1
+};
+
 static volatile int msg_dialog_active = 0;
+static int msg_dialog_action = MSG_ACTION_EXIT_XMB;
+static int msg_delete_host_idx = -1;
+static char msg_dialog_text[192] = "";
 
 static void ui_msg_dialog_callback(msgButton button, void *usrData) {
     (void)usrData;
     msgDialogClose(0.0f);
     msg_dialog_active = 0;
-    if (button == MSG_DIALOG_BTN_YES) {
-        ui_push_log("Exit confirmed by user. Quitting to PS3 XMB...");
-        ui_stop();
+    if (msg_dialog_action == MSG_ACTION_DELETE_HOST) {
+        if (button == MSG_DIALOG_BTN_YES &&
+            msg_delete_host_idx >= 0 && msg_delete_host_idx < host_count) {
+            char removed_addr[HOST_ADDR_LEN];
+            snprintf(removed_addr, sizeof(removed_addr), "%s", host_list[msg_delete_host_idx].address);
+            delete_host_entry(msg_delete_host_idx);
+            char log_msg[128];
+            snprintf(log_msg, sizeof(log_msg), "Deleted host & certs: %s", removed_addr);
+            ui_push_log(log_msg);
+        } else {
+            ui_push_log("Host deletion canceled.");
+        }
+        msg_delete_host_idx = -1;
     } else {
-        ui_push_log("Exit canceled.");
+        if (button == MSG_DIALOG_BTN_YES) {
+            ui_push_log("Exit confirmed by user. Quitting to PS3 XMB...");
+            ui_stop();
+        } else {
+            ui_push_log("Exit canceled.");
+        }
     }
 }
 
 void ui_open_exit_dialog(void) {
     if (msg_dialog_active || osk_active) return;
     msg_dialog_active = 1;
+    msg_dialog_action = MSG_ACTION_EXIT_XMB;
     msgDialogOpen2(MSG_DIALOG_NORMAL | MSG_DIALOG_BTN_TYPE_YESNO | MSG_DIALOG_DEFAULT_CURSOR_NO,
                    "Do you want to quit Moonlight and return to the PS3 XMB?",
+                   ui_msg_dialog_callback, NULL, NULL);
+}
+
+static void ui_open_delete_host_dialog(int host_idx) {
+    if (msg_dialog_active || osk_active) return;
+    if (host_idx < 0 || host_idx >= host_count) return;
+
+    char label[140];
+    format_host_display(&host_list[host_idx], label, sizeof(label));
+    snprintf(msg_dialog_text, sizeof(msg_dialog_text),
+             "Delete host '%s' and its pairing certificates?", label);
+
+    msg_dialog_active = 1;
+    msg_dialog_action = MSG_ACTION_DELETE_HOST;
+    msg_delete_host_idx = host_idx;
+    msgDialogOpen2(MSG_DIALOG_NORMAL | MSG_DIALOG_BTN_TYPE_YESNO | MSG_DIALOG_DEFAULT_CURSOR_NO,
+                   msg_dialog_text,
                    ui_msg_dialog_callback, NULL, NULL);
 }
 
@@ -735,8 +1059,12 @@ void ui_init(int width, int height, int is_4_3) {
     // Enforce detected hardware display aspect ratio and refresh safe layout with loaded overscan
     ui_aspect_ratio = ui_display_is_4_3 ? ASPECT_RATIO_4_3 : ASPECT_RATIO_16_9;
     ui_update_safe_layout();
-    char cfg_log[96];
-    snprintf(cfg_log, sizeof(cfg_log), "Config: Target Host [%s]", target_ip_str);
+    char cfg_log[128];
+    if (host_count > 0) {
+        snprintf(cfg_log, sizeof(cfg_log), "Config: %d host(s), active [%.63s]", host_count, target_ip_str);
+    } else {
+        snprintf(cfg_log, sizeof(cfg_log), "Config: No hosts configured yet");
+    }
     ui_push_log(cfg_log);
 
     // Register sysutil callback on slot 1 for OSK keyboard lifecycle
@@ -808,6 +1136,32 @@ static void draw_background_gradient() {
     tiny3d_VertexFcolor(0.102f, 0.137f, 0.494f, 1.0f);
     tiny3d_VertexPos(x1, UY(67), 65535);
     tiny3d_VertexFcolor(0.102f, 0.137f, 0.494f, 1.0f);
+    tiny3d_End();
+}
+
+/** Draw a Material Dark selection card with a pink left accent bar for list menus. */
+static void draw_list_selection_card(float x0, float x1, float row_y, float row_h) {
+    tiny3d_SetPolygon(TINY3D_TRIANGLE_STRIP);
+    tiny3d_VertexPos(x0, row_y, 65535);
+    tiny3d_VertexFcolor(0.16f, 0.16f, 0.16f, 0.95f);
+    tiny3d_VertexPos(x1, row_y, 65535);
+    tiny3d_VertexFcolor(0.16f, 0.16f, 0.16f, 0.95f);
+    tiny3d_VertexPos(x0, row_y + row_h, 65535);
+    tiny3d_VertexFcolor(0.16f, 0.16f, 0.16f, 0.95f);
+    tiny3d_VertexPos(x1, row_y + row_h, 65535);
+    tiny3d_VertexFcolor(0.16f, 0.16f, 0.16f, 0.95f);
+    tiny3d_End();
+
+    // Left Accent Line (#FF82B1)
+    tiny3d_SetPolygon(TINY3D_TRIANGLE_STRIP);
+    tiny3d_VertexPos(x0, row_y, 65535);
+    tiny3d_VertexFcolor(1.0f, 0.51f, 0.69f, 1.0f);
+    tiny3d_VertexPos(x0 + SX(4), row_y, 65535);
+    tiny3d_VertexFcolor(1.0f, 0.51f, 0.69f, 1.0f);
+    tiny3d_VertexPos(x0, row_y + row_h, 65535);
+    tiny3d_VertexFcolor(1.0f, 0.51f, 0.69f, 1.0f);
+    tiny3d_VertexPos(x0 + SX(4), row_y + row_h, 65535);
+    tiny3d_VertexFcolor(1.0f, 0.51f, 0.69f, 1.0f);
     tiny3d_End();
 }
 
@@ -1070,36 +1424,83 @@ static void ui_loop(void *arg) {
                     active_main_item = (active_main_item + 1) % MAIN_MENU_ITEM_COUNT;
                 }
                 
-                // Action handling per main menu item
+                // Action handling per main menu item (Active Host header is display-only)
                 if (active_main_item == 0) {
-                    // Host IP row: Open native OSK keyboard on Cross, Left, or Right
-                    if ((pad.buttons_pressed & A_FLAG) || (pad.buttons_pressed & LEFT_FLAG) || (pad.buttons_pressed & RIGHT_FLAG)) {
-                        ui_open_osk();
+                    // Host Management Submenu
+                    if ((pad.buttons_pressed & A_FLAG) || (pad.buttons_pressed & RIGHT_FLAG)) {
+                        selected_host_idx = (host_count > 0) ? active_host_idx : 0;
+                        refresh_host_paired_flags();
+                        ui_state = UI_STATE_HOSTS;
                     }
                 } else if (active_main_item == 1) {
+                    // Connect / Pair action button
+                    if (pad.buttons_pressed & A_FLAG) {
+                        if (host_count == 0) {
+                            ui_open_osk_host(OSK_ACTION_ADD_HOST, -1);
+                        } else {
+                            ui_flush_settings_if_dirty();
+                            ui_state = UI_STATE_PAIRING;
+                        }
+                    }
+                } else if (active_main_item == 2) {
                     // Settings Submenu: Enter stream configuration menu
                     if ((pad.buttons_pressed & A_FLAG) || (pad.buttons_pressed & RIGHT_FLAG)) {
                         ui_state = UI_STATE_SETTINGS;
                         active_settings_item = 0;
                     }
-                } else if (active_main_item == 2) {
-                    // Connect / Pair action button
-                    if (pad.buttons_pressed & A_FLAG) {
+                }
+                
+                // START button initiates connection immediately when an active host is configured
+                if (pad.buttons_pressed & PLAY_FLAG) {
+                    if (host_count == 0) {
+                        ui_push_log("Add a Sunshine host first.");
+                        ui_open_osk_host(OSK_ACTION_ADD_HOST, -1);
+                    } else {
                         ui_flush_settings_if_dirty();
                         ui_state = UI_STATE_PAIRING;
                     }
-                }
-                
-                // START button initiates connection immediately from anywhere in main menu
-                if (pad.buttons_pressed & PLAY_FLAG) {
-                    ui_flush_settings_if_dirty();
-                    ui_state = UI_STATE_PAIRING;
                 }
 
                 // Circle button opens native PS3 confirmation dialog to exit to XMB
                 if (pad.buttons_pressed & B_FLAG) {
                     ui_flush_settings_if_dirty();
                     ui_open_exit_dialog();
+                }
+            }
+        } else if (ui_state == UI_STATE_HOSTS) {
+            if (!osk_active && !msg_dialog_active) {
+                if (host_count > 0) {
+                    if (pad.buttons_pressed & UP_FLAG) {
+                        selected_host_idx = (selected_host_idx + host_count - 1) % host_count;
+                    }
+                    if (pad.buttons_pressed & DOWN_FLAG) {
+                        selected_host_idx = (selected_host_idx + 1) % host_count;
+                    }
+                    if (pad.buttons_pressed & A_FLAG) {
+                        active_host_idx = selected_host_idx;
+                        sync_active_host_ip();
+                        ui_save_settings();
+                        ui_state = UI_STATE_IP_ENTRY;
+                    } else if (pad.buttons_pressed & Y_FLAG) {
+                        // Triangle edits highlighted host address via OSK
+                        ui_open_osk_host(OSK_ACTION_EDIT_HOST, selected_host_idx);
+                    } else if (pad.buttons_pressed & BACK_FLAG) {
+                        // Select deletes highlighted host and its isolated certs after confirmation
+                        ui_open_delete_host_dialog(selected_host_idx);
+                    }
+                } else if (pad.buttons_pressed & A_FLAG) {
+                    ui_open_osk_host(OSK_ACTION_ADD_HOST, -1);
+                }
+
+                // Square adds a new host from anywhere in Manage Hosts
+                if (pad.buttons_pressed & X_FLAG) {
+                    ui_open_osk_host(OSK_ACTION_ADD_HOST, -1);
+                }
+
+                // Circle returns to Main Menu
+                if (pad.buttons_pressed & B_FLAG) {
+                    ui_flush_settings_if_dirty();
+                    ui_state = UI_STATE_IP_ENTRY;
                 }
             }
         } else if (ui_state == UI_STATE_SETTINGS) {
@@ -1363,44 +1764,174 @@ static void ui_loop(void *arg) {
                 SetFontColor(0xffffffff, 0);
                 DrawString(UX(40), UY(18), "Moonlight PS3");
                 
-                // Row 0: Sunshine Host
-                SetFontSize(SF(24), SF(24));
-                SetFontColor((active_main_item == 0) ? 0xff82b1ff : 0xffb0bec5, 0);
-                float next_x = DrawString(UX(60), UY(125), "Sunshine Host:");
-                
-                SetFontColor((active_main_item == 0) ? 0xff82b1ff : 0xffffffff, 0);
-                DrawFormatString(next_x + SX(20), UY(125), "[ %s ]", target_ip_str);
+                // Non-interactive Active Host status banner (#181818 card + #3F51B5 left accent)
+                float card_x0 = UX(60);
+                float card_x1 = ui_safe_x + ui_safe_w - SX(60);
+                float card_y0 = UY(94);
+                float card_y1 = UY(140);
 
-                // Row 1: Settings Sub-menu Link
+                tiny3d_SetPolygon(TINY3D_TRIANGLE_STRIP);
+                tiny3d_VertexPos(card_x0, card_y0, 65535);
+                tiny3d_VertexFcolor(0.095f, 0.095f, 0.095f, 0.92f);
+                tiny3d_VertexPos(card_x1, card_y0, 65535);
+                tiny3d_VertexFcolor(0.095f, 0.095f, 0.095f, 0.92f);
+                tiny3d_VertexPos(card_x0, card_y1, 65535);
+                tiny3d_VertexFcolor(0.095f, 0.095f, 0.095f, 0.92f);
+                tiny3d_VertexPos(card_x1, card_y1, 65535);
+                tiny3d_VertexFcolor(0.095f, 0.095f, 0.095f, 0.92f);
+                tiny3d_End();
+
+                tiny3d_SetPolygon(TINY3D_TRIANGLE_STRIP);
+                tiny3d_VertexPos(card_x0, card_y0, 65535);
+                tiny3d_VertexFcolor(0.247f, 0.318f, 0.710f, 1.0f);
+                tiny3d_VertexPos(card_x0 + SX(4), card_y0, 65535);
+                tiny3d_VertexFcolor(0.247f, 0.318f, 0.710f, 1.0f);
+                tiny3d_VertexPos(card_x0, card_y1, 65535);
+                tiny3d_VertexFcolor(0.247f, 0.318f, 0.710f, 1.0f);
+                tiny3d_VertexPos(card_x0 + SX(4), card_y1, 65535);
+                tiny3d_VertexFcolor(0.247f, 0.318f, 0.710f, 1.0f);
+                tiny3d_End();
+
+                SetFontSize(SF(21), SF(21));
+                SetFontColor(0xb0bec5ff, 0); // Cool slate gray (RGBA)
+                float next_x = DrawString(UX(76), UY(107), "Active Host:");
+                
+                if (host_count == 0) {
+                    SetFontColor(0x9e9e9eff, 0);
+                    DrawString(next_x + SX(14), UY(107), "None (open Manage Hosts to add)");
+                } else {
+                    char host_label[140];
+                    format_host_display(&host_list[active_host_idx], host_label, sizeof(host_label));
+                    SetFontColor(0x80d8ffff, 0); // Crisp Material Cyan (RGBA)
+                    if (host_count > 1) {
+                        DrawFormatString(next_x + SX(14), UY(107), "%s  (%d/%d)",
+                                         host_label, active_host_idx + 1, host_count);
+                    } else {
+                        DrawString(next_x + SX(14), UY(107), host_label);
+                    }
+                }
+
+                // Row 0: Manage Hosts Sub-menu Link
                 SetFontSize(SF(24), SF(24));
-                SetFontColor((active_main_item == 1) ? 0xff82b1ff : 0xffffffff, 0);
-                DrawString(UX(60), UY(185), "[ CONFIGURE STREAM SETTINGS ]");
+                SetFontColor((active_main_item == 0) ? 0xff82b1ff : 0xffffffff, 0);
+                DrawFormatString(UX(60), UY(178), "[ MANAGE HOSTS (%d saved) ]", host_count);
+
+                // Row 1: Connect / Pair Action Button
+                SetFontSize(SF(24), SF(24));
+                if (host_count == 0) {
+                    SetFontColor((active_main_item == 1) ? 0xff82b1ff : 0x757575ff, 0);
+                } else {
+                    SetFontColor((active_main_item == 1) ? 0xff82b1ff : 0xffffffff, 0);
+                }
+                DrawString(UX(60), UY(236), "[ CONNECT / PAIR TO HOST ]");
+
+                // Subtle horizontal divider separating host/connect actions from stream settings
+                tiny3d_SetPolygon(TINY3D_TRIANGLE_STRIP);
+                tiny3d_VertexPos(card_x0, UY(296), 65535);
+                tiny3d_VertexFcolor(0.247f, 0.318f, 0.710f, 0.45f);
+                tiny3d_VertexPos(card_x1, UY(296), 65535);
+                tiny3d_VertexFcolor(0.247f, 0.318f, 0.710f, 0.45f);
+                tiny3d_VertexPos(card_x0, UY(298), 65535);
+                tiny3d_VertexFcolor(0.247f, 0.318f, 0.710f, 0.45f);
+                tiny3d_VertexPos(card_x1, UY(298), 65535);
+                tiny3d_VertexFcolor(0.247f, 0.318f, 0.710f, 0.45f);
+                tiny3d_End();
+
+                // Row 2: Settings Sub-menu Link
+                SetFontSize(SF(24), SF(24));
+                SetFontColor((active_main_item == 2) ? 0xff82b1ff : 0xffffffff, 0);
+                DrawString(UX(60), UY(322), "[ CONFIGURE STREAM SETTINGS ]");
                 
                 // Active settings summary preview
                 SetFontSize(SF(18), SF(18));
-                SetFontColor(0xff9e9e9e, 0);
+                SetFontColor(0x9e9e9eff, 0); // Neutral gray (RGBA)
                 int kbps = ui_bitrate_options[ui_bitrate_idx];
                 if (kbps % 1000 == 0) {
-                    DrawFormatString(UX(60), UY(225), "Current: %d FPS | %d Mbps | %s | %s | %s", 
-                                     ui_fps, kbps / 1000, 
+                    DrawFormatString(UX(60), UY(362), "Current: %d FPS | %d Mbps | %s | %s | %s",
+                                     ui_fps, kbps / 1000,
                                      ui_display_is_4_3 ? "4:3 Display" : "16:9 Display",
                                      ui_get_stream_res_name(), ui_get_scaling_mode_name());
                 } else {
-                    DrawFormatString(UX(60), UY(225), "Current: %d FPS | %.1f Mbps | %s | %s | %s", 
+                    DrawFormatString(UX(60), UY(362), "Current: %d FPS | %.1f Mbps | %s | %s | %s",
                                      ui_fps, (float)kbps / 1000.0f,
                                      ui_display_is_4_3 ? "4:3 Display" : "16:9 Display",
                                      ui_get_stream_res_name(), ui_get_scaling_mode_name());
                 }
 
-                // Row 2: Connect / Pair Action Button
-                SetFontSize(SF(24), SF(24));
-                SetFontColor((active_main_item == 2) ? 0xff82b1ff : 0xffffffff, 0);
-                DrawString(UX(60), UY(280), "[ CONNECT / PAIR TO HOST ]");
+                // Clean controls legend
+                SetFontSize(SF(18), SF(18));
+                SetFontColor(0x9e9e9eff, 0);
+                DrawString(UX(60), UY(458), "\x05 Navigate   |   \x01 Select   |   START Connect   |   \x02 Exit to XMB");
+            } else if (ui_state == UI_STATE_HOSTS) {
+                // Title inside #3F51B5 header bar
+                SetFontSize(SF(26), SF(26));
+                SetFontColor(0xffffffff, 0);
+                DrawString(UX(40), UY(18), "Moonlight PS3  -  Manage Hosts");
+
+                // Subtitle & count
+                SetFontSize(SF(22), SF(22));
+                SetFontColor(0xffffffff, 0);
+                DrawString(UX(60), UY(90), "Saved Sunshine Hosts:");
+                SetFontSize(SF(18), SF(18));
+                SetFontColor(0xb0bec5ff, 0);
+                DrawFormatString(UX(360), UY(92), "[ %d / %d ]",
+                                 (host_count > 0) ? (selected_host_idx + 1) : 0, host_count);
+
+                if (host_count > 0) {
+                    #define MAX_VISIBLE_HOSTS 5
+                    int start_idx = 0;
+                    if (selected_host_idx >= MAX_VISIBLE_HOSTS) {
+                        start_idx = selected_host_idx - MAX_VISIBLE_HOSTS + 1;
+                    }
+                    int visible_count = host_count - start_idx;
+                    if (visible_count > MAX_VISIBLE_HOSTS) visible_count = MAX_VISIBLE_HOSTS;
+
+                    for (int i = 0; i < visible_count; i++) {
+                        int idx = start_idx + i;
+                        float row_y = UY(130) + (i * SY(48));
+                        char host_label[140];
+                        format_host_display(&host_list[idx], host_label, sizeof(host_label));
+
+                        if (idx == selected_host_idx) {
+                            draw_list_selection_card(UX(55), UX(960), row_y, SY(40));
+                            SetFontSize(SF(21), SF(21));
+                            SetFontColor(0xff82b1ff, 0);
+                            DrawFormatString(UX(70), row_y + SY(8), "[ > ]  %s", host_label);
+                        } else {
+                            SetFontSize(SF(20), SF(20));
+                            SetFontColor(0xb0bec5ff, 0);
+                            DrawFormatString(UX(70), row_y + SY(8), "       %s", host_label);
+                        }
+
+                        // Status badge (Active / Paired) on the right side of the card
+                        SetFontSize(SF(17), SF(17));
+                        if (idx == active_host_idx && host_list[idx].paired) {
+                            SetFontColor(0x66bb6aff, 0);
+                            DrawString(UX(745), row_y + SY(10), "[ACTIVE | PAIRED]");
+                        } else if (idx == active_host_idx) {
+                            SetFontColor(0xff82b1ff, 0);
+                            DrawString(UX(745), row_y + SY(10), "[ACTIVE | NEW]");
+                        } else if (host_list[idx].paired) {
+                            SetFontColor(0x66bb6aff, 0);
+                            DrawString(UX(745), row_y + SY(10), "[PAIRED]");
+                        } else {
+                            SetFontColor(0x9e9e9eff, 0);
+                            DrawString(UX(745), row_y + SY(10), "[NEW]");
+                        }
+                    }
+                } else {
+                    SetFontSize(SF(22), SF(22));
+                    SetFontColor(0xff82b1ff, 0);
+                    DrawString(UX(60), UY(180), "No hosts configured yet.");
+                    SetFontSize(SF(18), SF(18));
+                    SetFontColor(0xb0bec5ff, 0);
+                    DrawString(UX(60), UY(218), "Press \x04 (Square) or \x01 (Cross) to add your first PC.");
+                }
 
                 // Clean controls legend
                 SetFontSize(SF(18), SF(18));
-                SetFontColor(0xff9e9e9e, 0);
-                DrawString(UX(60), UY(445), "\x05 Navigate   |   \x01 Select   |   \x02 Exit to XMB");
+                SetFontColor(0x9e9e9eff, 0);
+                DrawString(UX(60), UY(445), "\x01 Use   |   \x04 Add   |   \x03 Edit   |   SELECT Delete   |   \x02 Back");
             } else if (ui_state == UI_STATE_SETTINGS) {
                 // Title inside #3F51B5 header bar
                 SetFontSize(SF(26), SF(26));
@@ -1409,13 +1940,13 @@ static void ui_loop(void *arg) {
 
                 // Row 0: Target FPS
                 SetFontSize(SF(19), SF(19));
-                SetFontColor((active_settings_item == 0) ? 0xff82b1ff : 0xffb0bec5, 0);
+                SetFontColor((active_settings_item == 0) ? 0xff82b1ff : 0xb0bec5ff, 0);
                 DrawString(UX(60), UY(86), "Target FPS:");
                 SetFontColor((active_settings_item == 0) ? 0xff82b1ff : 0xffffffff, 0);
                 DrawFormatString(UX(430), UY(86), "[ %d FPS ]", ui_fps);
 
                 // Row 1: Target Bitrate
-                SetFontColor((active_settings_item == 1) ? 0xff82b1ff : 0xffb0bec5, 0);
+                SetFontColor((active_settings_item == 1) ? 0xff82b1ff : 0xb0bec5ff, 0);
                 DrawString(UX(60), UY(114), "Target Bitrate:");
                 SetFontColor((active_settings_item == 1) ? 0xff82b1ff : 0xffffffff, 0);
                 int kbps = ui_bitrate_options[ui_bitrate_idx];
@@ -1426,49 +1957,49 @@ static void ui_loop(void *arg) {
                 }
 
                 // Row 2: Stream Resolution (strictly filtered to active display!)
-                SetFontColor((active_settings_item == 2) ? 0xff82b1ff : 0xffb0bec5, 0);
+                SetFontColor((active_settings_item == 2) ? 0xff82b1ff : 0xb0bec5ff, 0);
                 DrawFormatString(UX(60), UY(142), "Stream Res (%s):", ui_display_is_4_3 ? "4:3 Display" : "16:9 Display");
                 SetFontColor((active_settings_item == 2) ? 0xff82b1ff : 0xffffffff, 0);
                 DrawFormatString(UX(430), UY(142), "[ %s ]", ui_get_stream_res_name());
 
                 // Row 3: Scaling Engine
-                SetFontColor((active_settings_item == 3) ? 0xff82b1ff : 0xffb0bec5, 0);
+                SetFontColor((active_settings_item == 3) ? 0xff82b1ff : 0xb0bec5ff, 0);
                 DrawString(UX(60), UY(170), "Scaling Engine:");
                 SetFontColor((active_settings_item == 3) ? 0xff82b1ff : 0xffffffff, 0);
                 DrawFormatString(UX(430), UY(170), "[ %s ]", ui_get_scaling_mode_name());
 
                 // Row 4: Overscan X (Horizontal, active display aspect mode only)
-                SetFontColor((active_settings_item == 4) ? 0xff82b1ff : 0xffb0bec5, 0);
+                SetFontColor((active_settings_item == 4) ? 0xff82b1ff : 0xb0bec5ff, 0);
                 DrawFormatString(UX(60), UY(198), "Overscan X (%s):", ui_display_is_4_3 ? "4:3" : "16:9");
                 SetFontColor((active_settings_item == 4) ? 0xff82b1ff : 0xffffffff, 0);
                 DrawFormatString(UX(430), UY(198), "[ %d%% ]", ui_get_overscan_x());
 
                 // Row 5: Overscan Y (Vertical, active display aspect mode only)
-                SetFontColor((active_settings_item == 5) ? 0xff82b1ff : 0xffb0bec5, 0);
+                SetFontColor((active_settings_item == 5) ? 0xff82b1ff : 0xb0bec5ff, 0);
                 DrawFormatString(UX(60), UY(226), "Overscan Y (%s):", ui_display_is_4_3 ? "4:3" : "16:9");
                 SetFontColor((active_settings_item == 5) ? 0xff82b1ff : 0xffffffff, 0);
                 DrawFormatString(UX(430), UY(226), "[ %d%% ]", ui_get_overscan_y());
 
                 // Row 6: Mouse Mode
-                SetFontColor((active_settings_item == 6) ? 0xff82b1ff : 0xffb0bec5, 0);
+                SetFontColor((active_settings_item == 6) ? 0xff82b1ff : 0xb0bec5ff, 0);
                 DrawString(UX(60), UY(254), "Mouse Mode:");
                 SetFontColor((active_settings_item == 6) ? 0xff82b1ff : 0xffffffff, 0);
                 DrawFormatString(UX(430), UY(254), "[ %s ]", (ui_mouse_mode == 0) ? "GAME (Relative / 3D)" : "DESKTOP (Absolute / 1:1)");
 
                 // Row 7: VSync Mode
-                SetFontColor((active_settings_item == 7) ? 0xff82b1ff : 0xffb0bec5, 0);
+                SetFontColor((active_settings_item == 7) ? 0xff82b1ff : 0xb0bec5ff, 0);
                 DrawString(UX(60), UY(282), "VSync Mode:");
                 SetFontColor((active_settings_item == 7) ? 0xff82b1ff : 0xffffffff, 0);
                 DrawFormatString(UX(430), UY(282), "[ %s ]", ui_vsync ? "ON (Smooth 60Hz)" : "OFF (Low Latency)");
 
                 // Row 8: Stats Overlay
-                SetFontColor((active_settings_item == 8) ? 0xff82b1ff : 0xffb0bec5, 0);
+                SetFontColor((active_settings_item == 8) ? 0xff82b1ff : 0xb0bec5ff, 0);
                 DrawString(UX(60), UY(310), "Stats Overlay:");
                 SetFontColor((active_settings_item == 8) ? 0xff82b1ff : 0xffffffff, 0);
                 DrawFormatString(UX(430), UY(310), "[ %s ]", show_stats ? "ON" : "OFF");
 
                 // Row 9: Verbose Logging
-                SetFontColor((active_settings_item == 9) ? 0xff82b1ff : 0xffb0bec5, 0);
+                SetFontColor((active_settings_item == 9) ? 0xff82b1ff : 0xb0bec5ff, 0);
                 DrawString(UX(60), UY(338), "Verbose Logging:");
                 SetFontColor((active_settings_item == 9) ? 0xff82b1ff : 0xffffffff, 0);
                 DrawFormatString(UX(430), UY(338), "[ %s ]", ui_verbose ? "ON" : "OFF");
@@ -1480,7 +2011,7 @@ static void ui_loop(void *arg) {
 
                 // Clean controls legend
                 SetFontSize(SF(18), SF(18));
-                SetFontColor(0xff9e9e9e, 0);
+                SetFontColor(0x9e9e9eff, 0);
                 DrawString(UX(60), UY(456), "\x05 Navigate   |   \x01 Select / Change   |   \x02 Back");
             } else if (ui_state == UI_STATE_PAIRING) {
                 // Title inside #3F51B5 header bar
@@ -1496,7 +2027,7 @@ static void ui_loop(void *arg) {
 
                     // Subheading instructions
                     SetFontSize(SF(18), SF(18));
-                    SetFontColor(0xffb0bec5, 0);
+                    SetFontColor(0xb0bec5ff, 0);
                     DrawString(UX(60), UY(150), "Open Sunshine Web UI (PIN Tab) and enter this PIN:");
 
                     // PIN Badge Card Container (#1E1E1E background with #3F51B5 top accent line)
@@ -1530,7 +2061,7 @@ static void ui_loop(void *arg) {
 
                     // Waiting status
                     SetFontSize(SF(18), SF(18));
-                    SetFontColor(0xff9e9e9e, 0);
+                    SetFontColor(0x9e9e9eff, 0);
                     DrawString(UX(60), UY(305), "Waiting for confirmation from host...");
                 } else {
                     SetFontSize(SF(24), SF(24));
@@ -1538,13 +2069,13 @@ static void ui_loop(void *arg) {
                     DrawString(UX(60), UY(180), "Connecting to Sunshine Host...");
 
                     SetFontSize(SF(18), SF(18));
-                    SetFontColor(0xffb0bec5, 0);
+                    SetFontColor(0xb0bec5ff, 0);
                     DrawString(UX(60), UY(220), "Initializing handshake session...");
                 }
 
                 // Bottom cancel button legend
                 SetFontSize(SF(18), SF(18));
-                SetFontColor(0xff9e9e9e, 0);
+                SetFontColor(0x9e9e9eff, 0);
                 DrawString(UX(60), UY(445), "\x02 Cancel Pairing");
             } else if (ui_state == UI_STATE_APPLIST) {
                 // Title inside #3F51B5 header bar
@@ -1559,7 +2090,7 @@ static void ui_loop(void *arg) {
 
                 if (current_app_list.count > 0) {
                     SetFontSize(SF(18), SF(18));
-                    SetFontColor(0xffb0bec5, 0);
+                    SetFontColor(0xb0bec5ff, 0);
                     DrawFormatString(UX(480), UY(95), "[ %d / %d ]", active_app_idx + 1, current_app_list.count);
 
                     // Render visible applications list
@@ -1576,52 +2107,30 @@ static void ui_loop(void *arg) {
                         float row_y = UY(135) + (i * SY(48));
 
                         if (idx == active_app_idx) {
-                            // Active selection card background (#242424 with pink accent border)
-                            tiny3d_SetPolygon(TINY3D_TRIANGLE_STRIP);
-                            tiny3d_VertexPos(UX(55), row_y, 65535);
-                            tiny3d_VertexFcolor(0.16f, 0.16f, 0.16f, 0.95f);
-                            tiny3d_VertexPos(UX(850), row_y, 65535);
-                            tiny3d_VertexFcolor(0.16f, 0.16f, 0.16f, 0.95f);
-                            tiny3d_VertexPos(UX(55), row_y + SY(40), 65535);
-                            tiny3d_VertexFcolor(0.16f, 0.16f, 0.16f, 0.95f);
-                            tiny3d_VertexPos(UX(850), row_y + SY(40), 65535);
-                            tiny3d_VertexFcolor(0.16f, 0.16f, 0.16f, 0.95f);
-                            tiny3d_End();
-
-                            // Left Accent Line (#FF82B1)
-                            tiny3d_SetPolygon(TINY3D_TRIANGLE_STRIP);
-                            tiny3d_VertexPos(UX(55), row_y, 65535);
-                            tiny3d_VertexFcolor(1.0f, 0.51f, 0.69f, 1.0f);
-                            tiny3d_VertexPos(UX(59), row_y, 65535);
-                            tiny3d_VertexFcolor(1.0f, 0.51f, 0.69f, 1.0f);
-                            tiny3d_VertexPos(UX(55), row_y + SY(40), 65535);
-                            tiny3d_VertexFcolor(1.0f, 0.51f, 0.69f, 1.0f);
-                            tiny3d_VertexPos(UX(59), row_y + SY(40), 65535);
-                            tiny3d_VertexFcolor(1.0f, 0.51f, 0.69f, 1.0f);
-                            tiny3d_End();
+                            draw_list_selection_card(UX(55), UX(850), row_y, SY(40));
 
                             SetFontSize(SF(22), SF(22));
                             SetFontColor(0xff82b1ff, 0); // Pink highlight
                             DrawFormatString(UX(70), row_y + SY(8), "[ > ]  %s", current_app_list.apps[idx].name);
                         } else {
                             SetFontSize(SF(20), SF(20));
-                            SetFontColor(0xffb0bec5, 0);
+                            SetFontColor(0xb0bec5ff, 0);
                             DrawFormatString(UX(70), row_y + SY(8), "       %s", current_app_list.apps[idx].name);
                         }
                     }
                 } else {
                     SetFontSize(SF(22), SF(22));
-                    SetFontColor(0xffff82b1, 0);
+                    SetFontColor(0xff82b1ff, 0);
                     DrawString(UX(60), UY(180), "No applications found on host.");
                 }
 
                 // Clean controls legend
                 SetFontSize(SF(18), SF(18));
-                SetFontColor(0xff9e9e9e, 0);
+                SetFontColor(0x9e9e9eff, 0);
                 DrawString(UX(60), UY(445), "\x05 Navigate   |   \x01 Launch Game   |   \x02 Cancel");
             } else if (ui_state == UI_STATE_ERROR) {
                 SetFontSize(SF(26), SF(26));
-                SetFontColor(0xffff5252, 0);
+                SetFontColor(0xff5252ff, 0);
                 DrawString(UX(60), UY(200), "ERROR: Target unreachable or Pairing failed.");
                 DrawString(UX(60), UY(260), "Press \x01 to return.");
                 if (pad.buttons_pressed & A_FLAG) ui_state = UI_STATE_IP_ENTRY;
@@ -1670,7 +2179,7 @@ static void ui_loop(void *arg) {
             tiny3d_End();
 
             SetFontSize(SF(16), SF(16));
-            SetFontColor(0xff80d8ff, 0); // Light Material Cyan/Blue for log readability
+            SetFontColor(0x80d8ffff, 0); // Light Material Cyan/Blue for log readability
             for (int i = 0; i < visible_log_count; i++) {
                 DrawString(UX(20), (ui_safe_y + (ui_safe_h * 0.73f)) + (i * SY(19)), visible_logs[i]);
             }

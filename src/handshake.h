@@ -13,6 +13,7 @@ typedef struct {
     char unique_id[64];
     char rtsp_session_url[256];
     char server_app_version[32]; // e.g. "7.1.431.0" from /serverinfo
+    char server_hostname[64];    // Optional host display name from /serverinfo <hostname>
 } handshake_info_t;
 
 #define MAX_APP_ENTRIES 32
@@ -37,5 +38,7 @@ int hv_launch(handshake_info_t *info, int app_id, const char *rikey, int rikeyid
 
 // Internal helpers (could be exposed if needed)
 int hv_generate_credentials(handshake_info_t *info);
+int hv_host_has_cert(const char *address);
+int hv_delete_host_credentials(const char *address);
 
 #endif
