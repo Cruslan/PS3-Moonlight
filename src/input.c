@@ -232,6 +232,79 @@ static inline short clamp_s16(int v) {
     return (short)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
 }
 
+/**
+ * @brief Decode an 8-bit analog trigger value from PS3 pressure telemetry.
+ *
+ * @param raw_pressure    16-bit pressure sample (0x0000..0x00FF) from padData.
+ * @param digital_pressed Non-zero when the digital L2/R2 bit is asserted.
+ * @param has_pressure    Non-zero when padData.len includes PRE_L2/PRE_R2.
+ * @return 8-bit analog trigger value (0x00..0xFF) for Moonlight protocol.
+ */
+static inline unsigned char decode_analog_trigger(unsigned int raw_pressure,
+                                                  unsigned int digital_pressed,
+                                                  int has_pressure) {
+    if (has_pressure) {
+        unsigned int clamped = (raw_pressure > 0xFFu) ? 0xFFu : raw_pressure;
+        /* Preserve digital L2/R2 usability on third-party pads that leave PRE_* zeroed. */
+        if (digital_pressed && clamped == 0u) {
+            return 0xFFu;
+        }
+        return (unsigned char)clamped;
+    }
+    return digital_pressed ? 0xFFu : 0x00u;
+}
+
+/**
+ * @brief Query PS3 controller connection and port-setting flags across all ports.
+ *
+ * Prefers ioPadGetInfo2 so port_setting flags can be inspected directly, falling
+ * back to legacy ioPadGetInfo when ioPadGetInfo2 is unavailable.
+ */
+static int poll_port_connection_state(u8 connected[PS3_MAX_CONTROLLERS],
+                                      u32 port_setting[PS3_MAX_CONTROLLERS],
+                                      int *has_port_settings) {
+    padInfo2 padinfo2;
+    memset(&padinfo2, 0, sizeof(padinfo2));
+    if (ioPadGetInfo2(&padinfo2) == 0) {
+        for (int i = 0; i < PS3_MAX_CONTROLLERS; i++) {
+            /* Bit 0 of port_status indicates active physical/BT connection. */
+            connected[i] = (u8)((padinfo2.port_status[i] & 1u) != 0);
+            port_setting[i] = padinfo2.port_setting[i];
+        }
+        *has_port_settings = 1;
+        return 1;
+    }
+
+    padInfo padinfo;
+    memset(&padinfo, 0, sizeof(padinfo));
+    if (ioPadGetInfo(&padinfo) == 0) {
+        for (int i = 0; i < PS3_MAX_CONTROLLERS; i++) {
+            connected[i] = (u8)(padinfo.status[i] != 0);
+            port_setting[i] = 0u;
+        }
+        *has_port_settings = 0;
+        return 1;
+    }
+
+    return 0;
+}
+
+/**
+ * @brief Enable PS3 pressure-sensitive button reporting for a controller port.
+ *
+ * DualShock 3 / Sixaxis controllers keep PRE_L2/PRE_R2 zeroed until pressure
+ * sensitivity (PAD_SETTINGS_PRESS_ON) is enabled on the port.
+ */
+static void enable_pad_pressure_mode(u32 port, u32 current_setting, int has_current_setting) {
+    u32 desired = (has_current_setting ? current_setting : 0u) | PAD_SETTINGS_PRESS_ON;
+    s32 ret = ioPadSetPortSetting(port, desired);
+    if (ret != PAD_OK) {
+        s32 legacy_ret = ioPadSetPressMode(port, PAD_PRESS_MODE_ON);
+        NLOG("[INPUT] Port %u pressure fallback ioPadSetPressMode -> %d (setPort=%d)",
+             (unsigned int)port, (int)legacy_ret, (int)ret);
+    }
+}
+
 /** Decode PSL1GHT padData bitfields and axes into Moonlight controller state. */
 static void decode_pad_data(const padData *paddata, ps3_port_cache_t *out) {
     int buttonFlags = 0;
@@ -262,24 +335,30 @@ static void decode_pad_data(const padData *paddata, ps3_port_cache_t *out) {
     out->ly = clamp_s16((paddata->ANA_L_V - 128) * -256);
     out->rx = clamp_s16((paddata->ANA_R_H - 128) * 256);
     out->ry = clamp_s16((paddata->ANA_R_V - 128) * -256);
-    out->lt = paddata->BTN_L2 ? 0xFF : 0x00;
-    out->rt = paddata->BTN_R2 ? 0xFF : 0x00;
+
+    /* Pressure bytes PRE_L2/PRE_R2 occupy button offsets 18..19; verify buffer length first. */
+    int has_pressure = (paddata->len > PAD_BUTTON_OFFSET_PRESS_R2);
+    out->lt = decode_analog_trigger(paddata->PRE_L2, paddata->BTN_L2, has_pressure);
+    out->rt = decode_analog_trigger(paddata->PRE_R2, paddata->BTN_R2, has_pressure);
 }
 
 static void input_loop(void *arg) {
     (void)arg;
-    padInfo padinfo;
     padData paddata;
     ps3_port_cache_t ports[PS3_MAX_CONTROLLERS];
     int prev_buttons[PS3_MAX_CONTROLLERS] = {0};
     u8 active_small[PS3_MAX_CONTROLLERS] = {0};
     u8 active_large[PS3_MAX_CONTROLLERS] = {0};
+    u8 press_configured[PS3_MAX_CONTROLLERS] = {0};
     uint16_t announced_mask = 0;
 
     memset(ports, 0, sizeof(ports));
 
     // Initialize all input device libraries (up to 7 PS3 controller ports)
     ioPadInit(PS3_MAX_CONTROLLERS);
+    for (int i = 0; i < PS3_MAX_CONTROLLERS; i++) {
+        ioPadSetPortSetting((u32)i, PAD_SETTINGS_PRESS_ON);
+    }
     ioKbInit(7);
     ioMouseInit(7);
 
@@ -287,8 +366,10 @@ static void input_loop(void *arg) {
         int stream_connected = connection_is_connected();
 
         // 1. Multi-Controller Polling (Ports 0..6)
-        memset(&padinfo, 0, sizeof(padinfo));
-        if (ioPadGetInfo(&padinfo) == 0) {
+        u8 port_connected[PS3_MAX_CONTROLLERS] = {0};
+        u32 port_setting[PS3_MAX_CONTROLLERS] = {0};
+        int has_port_settings = 0;
+        if (poll_port_connection_state(port_connected, port_setting, &has_port_settings)) {
             uint16_t active_mask = 0;
             int updated[PS3_MAX_CONTROLLERS] = {0};
             int combined_down = 0;
@@ -297,7 +378,14 @@ static void input_loop(void *arg) {
             int primary_stick_set = 0;
 
             for (int i = 0; i < PS3_MAX_CONTROLLERS; i++) {
-                if (padinfo.status[i]) {
+                if (port_connected[i]) {
+                    /* Ensure pressure-sensitive mode is enabled once per controller connection. */
+                    if (!press_configured[i]) {
+                        if (!has_port_settings || !(port_setting[i] & PAD_SETTINGS_PRESS_ON)) {
+                            enable_pad_pressure_mode((u32)i, port_setting[i], has_port_settings);
+                        }
+                        press_configured[i] = 1;
+                    }
                     active_mask |= (uint16_t)(1u << i);
                     memset(&paddata, 0, sizeof(paddata));
                     if (ioPadGetData((u32)i, &paddata) == 0 && paddata.len > 0) {
@@ -319,6 +407,7 @@ static void input_loop(void *arg) {
                     prev_buttons[i] = 0;
                     active_small[i] = 0;
                     active_large[i] = 0;
+                    press_configured[i] = 0;
                 }
             }
 
@@ -339,7 +428,7 @@ static void input_loop(void *arg) {
 
             // Apply rumble strictly on InputThread; stop any active motors if disconnected
             for (int i = 0; i < PS3_MAX_CONTROLLERS; i++) {
-                if (!padinfo.status[i]) continue;
+                if (!port_connected[i]) continue;
 
                 u8 target_small = stream_connected
                     ? (rumble_local[i].dirty ? rumble_local[i].small_motor : active_small[i])
