@@ -15,16 +15,14 @@ SFOXML		:= sfo.xml
 SFOXML_DEBUG	:= sfo_debug.xml
 
 SDK_REPO	:= Cruslan/ps3dev
-SDK_RELEASE	:= nightly-2026-11-05
+SDK_RELEASE	:= nightly-2026-12-20
 HOST_OS		:= $(shell uname -s)
 HOST_ARCH	:= $(shell uname -m)
 
-ifeq ($(HOST_OS)-$(HOST_ARCH),Darwin-arm64)
-SDK_ASSET	:= ps3dev-macos-ARM64.tar.gz
-else ifeq ($(HOST_OS)-$(HOST_ARCH),Darwin-x86_64)
-SDK_ASSET	:= ps3dev-macos-X64.tar.gz
-else ifeq ($(HOST_OS)-$(HOST_ARCH),Linux-x86_64)
+ifeq ($(HOST_OS)-$(HOST_ARCH),Linux-x86_64)
 SDK_ASSET	:= ps3dev-linux-X64.tar.gz
+else ifneq ($(filter Darwin-arm64 Darwin-x86_64,$(HOST_OS)-$(HOST_ARCH)),)
+$(error Prebuilt $(SDK_RELEASE) SDK assets are currently published for Linux-x86_64 only; build Cruslan/ps3dev from source and export PS3DEV)
 else
 $(error Unsupported build host: $(HOST_OS)-$(HOST_ARCH))
 endif

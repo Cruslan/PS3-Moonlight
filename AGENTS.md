@@ -154,10 +154,10 @@ PlayStation 3 client for Moonlight Game Streaming protocol (NVIDIA Shield / Suns
   - **Memory Budget**: Static systems consume $74.5\text{ MB}$; 6 buffers at 720p consume $24.0\text{ MB}$ (total $98.5\text{ MB}$), maintaining a comfortable **$114.5\text{ MB}$ free headroom** in the $213\text{ MB}$ user XDR RAM pool.
 
 ## Portable Prebuilt Toolchain & SDK Provisioning
-- **Release Target (`nightly-2026-11-05`)**:
-  - Prebuilt SDK distribution pinned to `Cruslan/ps3dev` release `nightly-2026-11-05`.
-  - Integrates patched PSL1GHT v2 with RSX command-buffer stability fixes and tiny3d hardware alignment patches.
-  - Multi-platform host tarball support: macOS ARM64 (`ps3dev-macos-ARM64.tar.gz`), macOS x86_64 (`ps3dev-macos-X64.tar.gz`), and Linux x86_64 (`ps3dev-linux-X64.tar.gz`) automatically selected via `make prepare`.
+- **Release Target (`nightly-2026-12-20`)**:
+  - Prebuilt SDK distribution pinned to `Cruslan/ps3dev` release `nightly-2026-12-20`.
+  - Integrates the 8 minimal atomic `PSL1GHT` patches (RSX command-buffer stability, `allowTex`, `A8L8`, `vdecH264Info` layout) and tiny3d hardware alignment patch.
+  - Prebuilt host tarball published for Linux x86_64 (`ps3dev-linux-X64.tar.gz`), automatically selected via `make prepare`; macOS prebuilt assets were dropped starting with `nightly-2026-12-20`.
 
 ## RTSP Handshake Latency Mitigation & Diagnostics (Issue #18)
 - **Context**: On PS3 802.11g Wi-Fi, consecutive RTSP requests over TCP port `48010` were reported arriving ~2s apart, hitting Sunshine's default single-shot `10000 ms` `ping_timeout`.

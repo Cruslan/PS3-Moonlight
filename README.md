@@ -55,7 +55,7 @@ cd PS3-Moonlight
 
 ### 2. Prepare the PS3 SDK Environment
 
-Moonlight PS3 requires a PSL1GHT v2 toolchain with critical RSX command buffer and memory alignment patches. Running `make prepare` automatically downloads and extracts the pre-built, patched SDK and PSL1GHT toolchain from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (`nightly-2026-11-05`) for your host operating system (macOS ARM64/x64 or Linux x64) directly into the project root directory (`./ps3dev`):
+Moonlight PS3 requires a PSL1GHT v2 toolchain with critical RSX command buffer and memory alignment patches. Running `make prepare` automatically downloads and extracts the pre-built, patched SDK and PSL1GHT toolchain from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (`nightly-2026-12-20`) for Linux x64 directly into the project root directory (`./ps3dev`):
 
 ```bash
 make prepare
