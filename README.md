@@ -126,6 +126,24 @@ Settings are persisted across reboots in `/dev_hdd0/game/MNLT00001/USRDIR/config
 
 ---
 
+## Troubleshooting (Wi-Fi / Sunshine)
+
+Wired Ethernet is strongly recommended for the lowest latency and highest stability on PS3. If you connect over the PS3's built-in **802.11g Wi-Fi**, the multi-step RTSP handshake can take longer than Sunshine's default `ping_timeout` (`10000` ms / 10s), causing the launch session to time out silently right before video starts (see [#18](https://github.com/Cruslan/PS3-Moonlight/issues/18)).
+
+Add or update the following settings in `sunshine.conf` on your host PC and restart Sunshine:
+
+```ini
+ping_timeout = 30000
+lan_encryption_mode = 0
+hevc_mode = 0
+av1_mode = 0
+```
+
+- `ping_timeout = 30000`: Gives slow Wi-Fi RTSP handshakes ample headroom (15000 ms is typically the minimum if you hit the 10s default).
+- `lan_encryption_mode = 0`, `hevc_mode = 0`, `av1_mode = 0`: Ensures unencrypted H.264 streaming compatible with PS3's hardware `cellVdec` decoder.
+
+---
+
 ## Credits & Acknowledgments
 
 - **[Moonlight-QT](https://github.com/moonlight-stream/moonlight-qt)**: Core client architecture, GameStream/Sunshine protocol handling, icon/graphics assets, and streaming implementation are adapted from Moonlight-QT.

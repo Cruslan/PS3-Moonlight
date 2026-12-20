@@ -4,6 +4,12 @@
 #define RTSP_CONNECT_TIMEOUT_SEC 10
 #define RTSP_RECEIVE_TIMEOUT_SEC 15
 #define RTSP_RETRY_DELAY_MS 500
+#define RTSP_MAX_DEFERRED_CLOSES 8
+
+typedef struct _RTSP_CLOSE_BATCH {
+    SOCKET sockets[RTSP_MAX_DEFERRED_CLOSES];
+    int count;
+} RTSP_CLOSE_BATCH;
 
 static int currentSeqNumber;
 static char rtspTargetUrl[256];
@@ -20,6 +26,7 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 static uint32_t encryptionSequenceNumber;
 
 static SOCKET sock = INVALID_SOCKET;
+static RTSP_CLOSE_BATCH deferredCloseBatch;
 static ENetHost* client;
 static ENetPeer* peer;
 
@@ -373,21 +380,265 @@ Exit:
     return ret;
 }
 
+static bool startsWithIgnoreCaseN(const char* s, size_t remaining, const char* prefix, size_t prefixLen) {
+    if (remaining < prefixLen) {
+        return false;
+    }
+
+    for (size_t i = 0; i < prefixLen; i++) {
+        unsigned char a = (unsigned char)s[i];
+        unsigned char b = (unsigned char)prefix[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = (unsigned char)(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = (unsigned char)(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static const char* findHeaderTerminator(const char* buf, int len) {
+    if (buf == NULL || len < 4) {
+        return NULL;
+    }
+
+    for (int i = 0; i <= len - 4; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' &&
+            buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            return &buf[i];
+        }
+    }
+
+    return NULL;
+}
+
+/* Determine whether a complete RTSP response has already been buffered so we
+ * can avoid stalling for a delayed/lost TCP FIN on high-latency links such as
+ * PS3 802.11g Wi-Fi.
+ *
+ * Protocol constraint: Sunshine's cmd_describe() omits Content-Length and sends
+ * the SDP body followed by shutdown_both. Therefore unencrypted responses with
+ * expectingPayload == true and no Content-Length header MUST keep waiting for EOF.
+ * Unencrypted 200 OK responses without a body (OPTIONS, SETUP, ANNOUNCE, PLAY)
+ * and all encrypted RTSP messages (which carry an explicit BE32 length prefix)
+ * can exit immediately once complete. */
+static bool isRtspResponseComplete(const char* buf, int len, bool expectingPayload, bool encrypted) {
+    if (buf == NULL || len <= 0) {
+        return false;
+    }
+
+    if (encrypted) {
+        uint32_t typeAndLen;
+        uint32_t payloadLen;
+
+        if (len < (int)sizeof(ENC_RTSP_HEADER)) {
+            return false;
+        }
+
+        /* Copy via memcpy to stay strictly aligned on Cell PPE (-mstrict-align). */
+        memcpy(&typeAndLen, buf, sizeof(typeAndLen));
+        typeAndLen = BE32(typeAndLen);
+        if (!(typeAndLen & ENCRYPTED_RTSP_BIT)) {
+            return false;
+        }
+
+        payloadLen = typeAndLen & ~ENCRYPTED_RTSP_BIT;
+        return (uint32_t)(len - (int)sizeof(ENC_RTSP_HEADER)) >= payloadLen;
+    }
+
+    const char* headerEnd = findHeaderTerminator(buf, len);
+    if (headerEnd == NULL) {
+        return false;
+    }
+
+    int headersLen = (int)(headerEnd - buf);
+    int bodyOffset = headersLen + 4;
+    bool hasContentLength = false;
+    size_t contentLength = 0;
+
+    /* Scan header lines for Content-Length (anchored at line start). */
+    const char* cursor = buf;
+    while (cursor < headerEnd) {
+        const char* lineEnd = cursor;
+        while (lineEnd < headerEnd && *lineEnd != '\r' && *lineEnd != '\n') {
+            lineEnd++;
+        }
+
+        size_t lineLen = (size_t)(lineEnd - cursor);
+        static const char clHeader[] = "content-length:";
+        const size_t clHeaderLen = sizeof(clHeader) - 1;
+        if (startsWithIgnoreCaseN(cursor, lineLen, clHeader, clHeaderLen)) {
+            const char* p = cursor + clHeaderLen;
+            while (p < lineEnd && (*p == ' ' || *p == '\t')) {
+                p++;
+            }
+
+            if (p >= lineEnd || *p < '0' || *p > '9') {
+                /* Malformed Content-Length: fall back to waiting for EOF. */
+                return false;
+            }
+
+            size_t parsed = 0;
+            while (p < lineEnd && *p >= '0' && *p <= '9') {
+                size_t digit = (size_t)(*p - '0');
+                if (parsed > ((size_t)-1 - digit) / 10) {
+                    return false;
+                }
+                parsed = parsed * 10 + digit;
+                p++;
+            }
+
+            /* Ignore trailing linear whitespace only; reject unexpected chars. */
+            while (p < lineEnd && (*p == ' ' || *p == '\t')) {
+                p++;
+            }
+            if (p != lineEnd) {
+                return false;
+            }
+
+            hasContentLength = true;
+            contentLength = parsed;
+            break;
+        }
+
+        cursor = lineEnd;
+        while (cursor < headerEnd && (*cursor == '\r' || *cursor == '\n')) {
+            cursor++;
+        }
+    }
+
+    if (hasContentLength) {
+        return (size_t)(len - bodyOffset) >= contentLength;
+    }
+
+    /* Without Content-Length, only skip EOF wait for non-payload 200 OK replies. */
+    if (!expectingPayload &&
+        startsWithIgnoreCaseN(buf, (size_t)headersLen, "RTSP/1.0 200", 12) &&
+        (headersLen == 12 || buf[12] == ' ' || buf[12] == '\t' || buf[12] == '\r' || buf[12] == '\n')) {
+        return true;
+    }
+
+    return false;
+}
+
+#ifdef __PPU__
+static void closeBatchSynchronously(RTSP_CLOSE_BATCH* batch) {
+    if (batch == NULL || batch->count <= 0) {
+        return;
+    }
+
+    uint64_t tStart = PltGetMillis();
+    for (int i = 0; i < batch->count; i++) {
+        if (batch->sockets[i] != INVALID_SOCKET) {
+            closeSocket(batch->sockets[i]);
+            batch->sockets[i] = INVALID_SOCKET;
+        }
+    }
+    int closedCount = batch->count;
+    batch->count = 0;
+    Limelog("RTSP close batch finished: %d sockets in %llu ms\n",
+            closedCount, (unsigned long long)(PltGetMillis() - tStart));
+}
+
+static void closeBatchAsyncThreadProc(void* context) {
+    RTSP_CLOSE_BATCH* batch = (RTSP_CLOSE_BATCH*)context;
+    closeBatchSynchronously(batch);
+    free(batch);
+}
+
+static void flushOldestDeferredSocket(RTSP_CLOSE_BATCH* batch) {
+    if (batch == NULL || batch->count <= 0) {
+        return;
+    }
+
+    SOCKET oldest = batch->sockets[0];
+    for (int i = 1; i < batch->count; i++) {
+        batch->sockets[i - 1] = batch->sockets[i];
+    }
+    batch->count--;
+    if (oldest != INVALID_SOCKET) {
+        closeSocket(oldest);
+    }
+}
+
+/* Defer closing a finished RTSP TCP socket on PS3 until after the handshake
+ * completes so any libnet close() stall cannot eat into Sunshine's ping_timeout. */
+static bool deferOrCloseRtspSocket(SOCKET s) {
+    if (s == INVALID_SOCKET) {
+        return false;
+    }
+
+    if (deferredCloseBatch.count < RTSP_MAX_DEFERRED_CLOSES) {
+        deferredCloseBatch.sockets[deferredCloseBatch.count++] = s;
+        return true;
+    }
+
+    closeSocket(s);
+    return false;
+}
+
+static void dispatchDeferredCloses(bool async) {
+    if (deferredCloseBatch.count <= 0) {
+        return;
+    }
+
+    if (!async) {
+        closeBatchSynchronously(&deferredCloseBatch);
+        return;
+    }
+
+    RTSP_CLOSE_BATCH* heapBatch = (RTSP_CLOSE_BATCH*)malloc(sizeof(*heapBatch));
+    if (heapBatch == NULL) {
+        closeBatchSynchronously(&deferredCloseBatch);
+        return;
+    }
+
+    *heapBatch = deferredCloseBatch;
+    deferredCloseBatch.count = 0;
+
+    PLT_THREAD closeThread;
+    if (PltCreateThread("RtspClose", closeBatchAsyncThreadProc, heapBatch, &closeThread) != 0) {
+        Limelog("RTSP async close thread create failed; closing synchronously\n");
+        closeBatchSynchronously(heapBatch);
+        free(heapBatch);
+        return;
+    }
+
+    PltDetachThread(&closeThread);
+}
+#endif
+
 // Send RTSP message and get response over TCP
-static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response, int* error) {
+static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response, bool expectingPayload, int* error) {
     SOCK_RET err;
     bool ret;
-    int offset;
+    int offset = 0;
     char* serializedMessage = NULL;
     int messageLen;
     char* responseBuffer;
     int responseBufferSize;
     int connectRetries;
+    int noDelayErr = -1;
+    bool gotFirstByte = false;
+    bool earlyComplete = false;
+    bool deferredClose = false;
+    uint64_t tStart;
+    uint64_t tAfterConnect;
+    uint64_t tAfterSend;
+    uint64_t tFirstByte = 0;
+    uint64_t tRecvDone = 0;
+    uint64_t closeMs = 0;
 
     *error = -1;
     ret = false;
     responseBuffer = NULL;
     connectRetries = 0;
+    tStart = PltGetMillis();
 
     // Retry up to 10 seconds if we receive ECONNREFUSED errors from the host PC.
     // This can happen with GFE 3.22 when initially launching a session because it
@@ -397,6 +648,14 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
         sock = connectTcpSocket(&RemoteAddr, AddrLen, RtspPortNumber, RTSP_CONNECT_TIMEOUT_SEC);
         if (sock == INVALID_SOCKET) {
             *error = LastSocketError();
+#ifdef __PPU__
+            /* If we ran out of socket descriptors due to deferred closes, reclaim
+             * the oldest finished socket and retry once immediately. */
+            if ((*error == EMFILE || *error == ENFILE || *error == ENOBUFS) && deferredCloseBatch.count > 0) {
+                flushOldestDeferredSocket(&deferredCloseBatch);
+                continue;
+            }
+#endif
             if (*error == ECONNREFUSED) {
                 // Try again after 500 ms on ECONNREFUSED
                 PltSleepMs(RTSP_RETRY_DELAY_MS);
@@ -411,7 +670,12 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
             break;
         }
     } while (connectRetries++ < (RTSP_CONNECT_TIMEOUT_SEC * 1000) / RTSP_RETRY_DELAY_MS && !ConnectionInterrupted);
+    tAfterConnect = PltGetMillis();
     if (sock == INVALID_SOCKET) {
+        Limelog("RTSP %s connect failed after %llu ms (err=%d)\n",
+                request->message.request.command,
+                (unsigned long long)(tAfterConnect - tStart),
+                *error);
         return ret;
     }
 
@@ -425,9 +689,11 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
 
     // Send our message split into smaller chunks to avoid MTU issues.
     // enableNoDelay() must have been called for sendMtuSafe() to work.
-    enableNoDelay(sock);
-    Limelog("Sending RTSP message (len: %d):\n%.*s\n", messageLen, messageLen, serializedMessage);
+    noDelayErr = enableNoDelay(sock);
+    Limelog("Sending RTSP message (len: %d, nodelay_rc: %d):\n%.*s\n",
+            messageLen, noDelayErr, messageLen, serializedMessage);
     err = sendMtuSafe(sock, serializedMessage, messageLen);
+    tAfterSend = PltGetMillis();
     if (err == SOCKET_ERROR) {
         *error = LastSocketError();
         Limelog("Failed to send RTSP message: %d\n", *error);
@@ -435,7 +701,7 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
     }
     Limelog("RTSP message sent, waiting for response...\n");
 
-    // Read the response until the server closes the connection
+    // Read the response until complete (or until the server closes the connection)
     offset = 0;
     responseBufferSize = 0;
     for (;;) {
@@ -476,9 +742,19 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
             break;
         }
         else {
+            if (!gotFirstByte) {
+                gotFirstByte = true;
+                tFirstByte = PltGetMillis();
+            }
             offset += err;
+
+            if (isRtspResponseComplete(responseBuffer, offset, expectingPayload, encryptedRtspEnabled)) {
+                earlyComplete = true;
+                break;
+            }
         }
     }
+    tRecvDone = PltGetMillis();
 
     // Decrypt (if necessary) and deserialize the RTSP response
     ret = unsealRtspMessage(responseBuffer, offset, response);
@@ -508,6 +784,7 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
     }
 
 Exit:
+    tRecvDone = gotFirstByte ? tRecvDone : PltGetMillis();
     if (serializedMessage != NULL) {
         free(serializedMessage);
     }
@@ -516,8 +793,33 @@ Exit:
         free(responseBuffer);
     }
 
-    closeSocket(sock);
+    {
+        uint64_t tBeforeClose = PltGetMillis();
+#ifdef __PPU__
+        if (ret && deferOrCloseRtspSocket(sock)) {
+            deferredClose = true;
+        }
+        else {
+            closeSocket(sock);
+        }
+#else
+        closeSocket(sock);
+#endif
+        closeMs = PltGetMillis() - tBeforeClose;
+    }
     sock = INVALID_SOCKET;
+
+    Limelog("RTSP %s timing(ms): connect=%llu nodelay_rc=%d send=%llu first_rx=%llu recv=%llu close=%s(%llu) bytes=%d early=%d\n",
+            request->message.request.command,
+            (unsigned long long)(tAfterConnect - tStart),
+            noDelayErr,
+            (unsigned long long)(tAfterSend - tAfterConnect),
+            (unsigned long long)(gotFirstByte ? (tFirstByte - tAfterSend) : 0),
+            (unsigned long long)(tRecvDone - tAfterSend),
+            deferredClose ? "async" : "sync",
+            (unsigned long long)closeMs,
+            offset,
+            earlyComplete ? 1 : 0);
     return ret;
 }
 
@@ -531,7 +833,7 @@ static bool transactRtspMessage(PRTSP_MESSAGE request, PRTSP_MESSAGE response, b
         return transactRtspMessageEnet(request, response, expectingPayload, error);
     }
     else {
-        return transactRtspMessageTcp(request, response, error);
+        return transactRtspMessageTcp(request, response, expectingPayload, error);
     }
 }
 
@@ -955,6 +1257,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
     useEnet = false; // Forced to false for Sunshine compatibility and better debugging on PS3
     currentSeqNumber = 1;
     hasSessionId = false;
+    deferredCloseBatch.count = 0;
     controlStreamId = APP_VERSION_AT_LEAST(7, 1, 431) ? "streamid=control/13/0" : "streamid=control/1/0";
     AudioEncryptionEnabled = false;
     encryptedRtspEnabled = serverInfo->rtspSessionUrl && strstr(serverInfo->rtspSessionUrl, "rtspenc://");
@@ -1395,6 +1698,12 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
     ret = 0;
 
 Exit:
+#ifdef __PPU__
+    // Drain finished RTSP sockets off the critical path when the handshake
+    // succeeded so PLAY returns straight into UDP stream establishment.
+    dispatchDeferredCloses(ret == 0);
+#endif
+
     // Cleanup the ENet stuff
     if (useEnet) {
         if (peer != NULL) {

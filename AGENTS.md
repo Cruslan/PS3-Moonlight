@@ -159,3 +159,12 @@ PlayStation 3 client for Moonlight Game Streaming protocol (NVIDIA Shield / Suns
   - Integrates patched PSL1GHT v2 with RSX command-buffer stability fixes and tiny3d hardware alignment patches.
   - Multi-platform host tarball support: macOS ARM64 (`ps3dev-macos-ARM64.tar.gz`), macOS x86_64 (`ps3dev-macos-X64.tar.gz`), and Linux x86_64 (`ps3dev-linux-X64.tar.gz`) automatically selected via `make prepare`.
 
+## RTSP Handshake Latency Mitigation & Diagnostics (Issue #18)
+- **Context**: On PS3 802.11g Wi-Fi, consecutive RTSP requests over TCP port `48010` were reported arriving ~2s apart, hitting Sunshine's default single-shot `10000 ms` `ping_timeout`.
+- **Changes (`third_party/moonlight-common-c/src/RtspConnection.c`)**:
+  - **Safe Early Exit (`isRtspResponseComplete`)**: Skips waiting for server TCP `FIN`/EOF on encrypted RTSP messages (via `ENC_RTSP_HEADER.typeAndLength`) and on unencrypted responses with explicit `Content-Length` or bodyless `200 OK` replies (`OPTIONS`, `SETUP`, `ANNOUNCE`, `PLAY`). Unencrypted `DESCRIBE` (`expectingPayload == true`, no `Content-Length`) continues waiting for EOF because Sunshine's `cmd_describe()` omits `Content-Length`.
+  - **PS3 Async Deferred Socket Close (`__PPU__`)**: Buffers finished RTSP sockets in `deferredCloseBatch` (reclaiming the oldest socket immediately on `EMFILE`/`ENFILE`/`ENOBUFS`) and closes them on a detached `RtspClose` thread after `PLAY` succeeds (synchronously on failure) so any `libnet` `close()` stall stays off Sunshine's `ping_timeout` path.
+  - **Per-Phase Telemetry**: Logs `connect`, `nodelay_rc`, `send`, `first_rx`, `recv`, `close(async/sync)`, `bytes`, and `early` per RTSP request via `Limelog` (UDP `18194`) to isolate the exact root cause on real Wi-Fi hardware.
+- **Documentation (`README.md`)**: Added a Wi-Fi / Sunshine troubleshooting section documenting `ping_timeout = 30000` (with `lan_encryption_mode = 0`, `hevc_mode = 0`, `av1_mode = 0`).
+
+
