@@ -55,7 +55,7 @@ cd PS3-Moonlight
 
 ### 2. Prepare the PS3 SDK Environment
 
-Moonlight PS3 requires a PSL1GHT v2 toolchain with critical RSX command buffer and memory alignment patches. Running `make prepare` automatically downloads and extracts the pre-built, patched SDK and PSL1GHT toolchain from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (`nightly-2026-12-20`) for Linux x64 directly into the project root directory (`./ps3dev`):
+Moonlight PS3 requires a PSL1GHT v2 toolchain with critical RSX command buffer and memory alignment patches. Running `make prepare` automatically resolves and downloads the latest pre-built, patched nightly SDK and PSL1GHT toolchain from [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) (override with `SDK_RELEASE=<tag>`, fallback `nightly-2026-12-27`) for Linux x64 directly into the project root directory (`./ps3dev`):
 
 ```bash
 make prepare
@@ -63,8 +63,8 @@ make prepare
 
 #### Why a Patched SDK?
 The toolchain distributed via [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev) integrates vital stability fixes necessary for reliable hardware streaming:
-- **`PSL1GHT` RSX Fixes**: Fixes a pointer scaling overflow in `rsxSetupContextData`, wraps 64-bit procedure descriptors in `__get_opd32` for 32-bit callback loaders, sets the required `allowTex` (bit 15 / `0x8000`) control bit in `LoadFragmentProgramLocation` (preventing RSX GPU lockups), and bounds FIFO spin loops in `ResetCommandBuffer`.
-- **`Tiny3D` Hardware Alignment Fix**: Enforces `-mstrict-align` in Tiny3D to prevent GCC 13+ from emitting unaligned 64-bit `stdx` doubleword stores into RSX I/O memory, eliminating fatal Cell PPE hardware alignment traps (black screen DSI / Machine Check crashes).
+- **`PSL1GHT` RSX Fixes (`0004`–`0007`)**: Drops the duplicate `NV40TCL_VIEWPORT_OFFSET` packet in `SetViewport`, bounds the texcoord loop and sets `allowTex` (bit 15 / `0x8000`) in `LoadFragmentProgramLocation`, fixes the jump offset/flush/timeout in `ResetCommandBuffer`, and defines `GCM_TEXTURE_FORMAT_A8L8`. (Earlier `0001`–`0003` and `0008` patches were upstreamed and dropped.)
+- **`Tiny3D` Alignment (Upstreamed)**: Upstream `wargio/Tiny3D#19` (`f4ff6394`) fixed unaligned RSX vertex/fragment writes via `volatile` pointers without requiring `-mstrict-align`, and `#20` (`677d74e1`) double-buffered RSX vertex memory, so the standalone Tiny3D patch was dropped.
 
 #### Using an Existing or Custom SDK (Manual Patching)
 If you already have a toolchain installed or prefer building upstream from source ([ps3dev/ps3dev](https://github.com/ps3dev/ps3dev)), you can apply these standalone patchsets manually from the [Cruslan/ps3dev patches layer](https://github.com/Cruslan/ps3dev/tree/main/patches):

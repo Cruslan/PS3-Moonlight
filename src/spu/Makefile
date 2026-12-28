@@ -10,7 +10,7 @@ BUILD_OPUS := build_opus
 
 ENABLE_PS3PERF ?= 0
 
-COMMON_SPU_CFLAGS := -Os -ffunction-sections -fdata-sections -Wall -I./include -I$(OPUS_DIR)/include -I$(PS3DEV)/spu/include
+COMMON_SPU_CFLAGS := -Os -ffunction-sections -fdata-sections -mwarn-reloc -Wall -I./include -I$(OPUS_DIR)/include -I$(PS3DEV)/spu/include
 
 ifeq ($(ENABLE_PS3PERF),1)
 CFLAGS  := $(COMMON_SPU_CFLAGS) -g -finstrument-functions -DENABLE_PS3PERF=1

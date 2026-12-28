@@ -154,10 +154,14 @@ PlayStation 3 client for Moonlight Game Streaming protocol (NVIDIA Shield / Suns
   - **Memory Budget**: Static systems consume $74.5\text{ MB}$; 6 buffers at 720p consume $24.0\text{ MB}$ (total $98.5\text{ MB}$), maintaining a comfortable **$114.5\text{ MB}$ free headroom** in the $213\text{ MB}$ user XDR RAM pool.
 
 ## Portable Prebuilt Toolchain & SDK Provisioning
-- **Release Target (`nightly-2026-12-20`)**:
-  - Prebuilt SDK distribution pinned to `Cruslan/ps3dev` release `nightly-2026-12-20`.
-  - Integrates the 8 minimal atomic `PSL1GHT` patches (RSX command-buffer stability, `allowTex`, `A8L8`, `vdecH264Info` layout) and tiny3d hardware alignment patch.
+- **Release Target (`nightly-2026-12-27`)**:
+  - Prebuilt SDK distribution pinned to `Cruslan/ps3dev` release `nightly-2026-12-27` (`ps3dev @ 2d92532`, `PSL1GHT @ 7e9a836`, GCC `13.2.0`).
+  - Integrates the 4 remaining minimal atomic `PSL1GHT` patches (`0004`–`0007`: `SetViewport`, `allowTex`/texcoord bounds, `ResetCommandBuffer` sync timeout, `GCM_TEXTURE_FORMAT_A8L8`). Earlier patches `0001`–`0003`, `0008`, and Tiny3D `0001` were dropped as upstreamed.
   - Prebuilt host tarball published for Linux x86_64 (`ps3dev-linux-X64.tar.gz`), automatically selected via `make prepare`; macOS prebuilt assets were dropped starting with `nightly-2026-12-20`.
+  - All 6 embedded video scaling shaders (`src/shaders/*.{vp,fp}` and `src/cas_shaders.h`) recompiled with `rsx-cgc -bin` (FP `-O3`) into native big-endian `"RSXS"` (`rsxShaderProgram`) containers via `make shaders`, matching `nightly-2026-12-27`'s `rsxFragmentProgramGetUCode()` / `rsxVertexProgramGetUCode()` ABI.
+  - Dropped global `-mstrict-align` from `Makefile` and `third_party/moonlight-common-c/Makefile.ps3` now that upstream `wargio/Tiny3D#19` (`volatile` RSX writes) is included in `nightly-2026-12-27`.
+  - Kept minimal `-mcpu=cell` on PPU (omitting defaults already implied by `-mcpu=cell`, no `-mstrict-align` or `-fmodulo-sched`) and added only non-default `-mwarn-reloc` on SPU (`src/spu/Makefile`).
+  - `make prepare` defaults to `SDK_RELEASE ?= latest` (resolving the newest non-draft `Cruslan/ps3dev` release via GitHub API with `nightly-2026-12-27` fallback).
 
 ## RTSP Handshake Latency Mitigation & Diagnostics (Issue #18)
 - **Context**: On PS3 802.11g Wi-Fi, consecutive RTSP requests over TCP port `48010` were reported arriving ~2s apart, hitting Sunshine's default single-shot `10000 ms` `ping_timeout`.
