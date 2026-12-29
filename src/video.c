@@ -20,7 +20,21 @@
 #include <rsx/rsx_program.h>
 #include <rsx/gcm_sys.h>
 #include <sys/mutex.h>
-#include "cas_shaders.h"
+
+// Embedded RSXS shader binaries built from src/shaders/*.cg via rsx-cgc and bin2s.
+extern const u8 hd_cas_quad_vp_vp[];
+extern const u8 hd_cas_upscale_fp_fp[];
+extern const u8 hd_box_downscale_fp_fp[];
+extern const u8 sd_cas_quad_vp_vp[];
+extern const u8 sd_cas_upscale_fp_fp[];
+extern const u8 sd_box_downscale_fp_fp[];
+
+#define hd_quad_vp_bin hd_cas_quad_vp_vp
+#define hd_cas_fp_bin  hd_cas_upscale_fp_fp
+#define hd_box_fp_bin  hd_box_downscale_fp_fp
+#define sd_quad_vp_bin sd_cas_quad_vp_vp
+#define sd_cas_fp_bin  sd_cas_upscale_fp_fp
+#define sd_box_fp_bin  sd_box_downscale_fp_fp
 
 // Discrete Shader RSX States:
 // HD Modes: 1080p and 720p (hd_cas_fp & hd_box_fp)

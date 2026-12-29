@@ -36,6 +36,8 @@ SDK_TAR		:= $(SDK_ASSET)
 -include $(PS3DEV)/ppu_rules
 
 CC		:= $(PS3DEV)/ppu/bin/ppu-gcc
+PPU_AS		?= $(PS3DEV)/ppu/bin/ppu-as
+BIN2S		?= $(PS3DEV)/bin/bin2s
 RSX_CGC		?= $(PS3DEV)/bin/rsx-cgc
 
 TARGET			:= moonlight-ps3
@@ -70,6 +72,13 @@ LIBCOMMON		:= third_party/moonlight-common-c/libmoonlight-common-c.a
 LIBOPUS			:= third_party/opus/libopus.a
 SPU_RETAIL_OBJ		:= $(BUILD)/spu_opus_retail.bin.o
 SPU_DEBUG_OBJ		:= $(BUILD)/spu_opus_debug.bin.o
+SHADER_OBJS		:= \
+	$(BUILD)/shaders/hd_cas_quad_vp.vp.o \
+	$(BUILD)/shaders/sd_cas_quad_vp.vp.o \
+	$(BUILD)/shaders/hd_cas_upscale_fp.fp.o \
+	$(BUILD)/shaders/hd_box_downscale_fp.fp.o \
+	$(BUILD)/shaders/sd_cas_upscale_fp.fp.o \
+	$(BUILD)/shaders/sd_box_downscale_fp.fp.o
 
 $(SPU_RETAIL_OBJ): FORCE
 	@mkdir -p $(BUILD)
@@ -89,11 +98,11 @@ $(LIBCOMMON): FORCE
 $(LIBOPUS): FORCE
 	CFLAGS="-mcpu=cell -O2 -Wall -fno-lto -DHAVE_LRINTF -DUSE_ALLOCA" $(MAKE) -C third_party/opus -f Makefile.unix CC=$(abspath $(PS3DEV))/ppu/bin/ppu-gcc AR=$(abspath $(PS3DEV))/ppu/bin/ppu-ar RANLIB=$(abspath $(PS3DEV))/ppu/bin/ppu-ranlib lib
 
-$(TARGET).elf: $(RETAIL_OFILES) $(SPU_RETAIL_OBJ) $(LIBCOMMON) $(LIBOPUS)
-	$(CC) $(RETAIL_OFILES) $(SPU_RETAIL_OBJ) $(LDFLAGS) $(RETAIL_LIBS) -o $@
+$(TARGET).elf: $(RETAIL_OFILES) $(SPU_RETAIL_OBJ) $(SHADER_OBJS) $(LIBCOMMON) $(LIBOPUS)
+	$(CC) $(RETAIL_OFILES) $(SPU_RETAIL_OBJ) $(SHADER_OBJS) $(LDFLAGS) $(RETAIL_LIBS) -o $@
 
-$(TARGET_DEBUG).elf: check_debug_deps $(DEBUG_OFILES) $(SPU_DEBUG_OBJ) $(LIBCOMMON) $(LIBOPUS)
-	$(CC) $(DEBUG_OFILES) $(SPU_DEBUG_OBJ) $(DEBUG_LDFLAGS) $(DEBUG_LIBS) -o $@
+$(TARGET_DEBUG).elf: check_debug_deps $(DEBUG_OFILES) $(SPU_DEBUG_OBJ) $(SHADER_OBJS) $(LIBCOMMON) $(LIBOPUS)
+	$(CC) $(DEBUG_OFILES) $(SPU_DEBUG_OBJ) $(SHADER_OBJS) $(DEBUG_LDFLAGS) $(DEBUG_LIBS) -o $@
 
 -include $(RETAIL_OFILES:.o=.d)
 -include $(DEBUG_OFILES:.o=.d)
@@ -181,8 +190,10 @@ prepare:
 	fi; \
 	RELEASE_TAG="$(SDK_RELEASE)"; \
 	if [ "$$RELEASE_TAG" = "latest" ]; then \
-		RELEASE_TAG=$$(curl --fail --location --silent --show-error "$(SDK_API_URL)" 2>/dev/null | \
-			python3 -c 'import json,sys; asset=sys.argv[1]; rels=[r for r in json.load(sys.stdin) if not r.get("draft") and any(a.get("name")==asset for a in r.get("assets",[]))]; rels.sort(key=lambda r: r.get("published_at",""), reverse=True); print(rels[0]["tag_name"] if rels else "")' "$(SDK_ASSET)" 2>/dev/null); \
+		if command -v jq >/dev/null 2>&1; then \
+			RELEASE_TAG=$$(curl --fail --location --silent --show-error "$(SDK_API_URL)" 2>/dev/null | \
+				jq -r --arg asset "$(SDK_ASSET)" '[.[] | select((.draft | not) and any(.assets[]?; .name == $$asset))] | sort_by(.published_at // "") | reverse | .[0].tag_name // ""' 2>/dev/null); \
+		fi; \
 		if [ -z "$$RELEASE_TAG" ]; then \
 			echo "[prepare] Uyari: En son surum GitHub API uzerinden cozumlenemedi; $(SDK_FALLBACK) kullaniliyor."; \
 			RELEASE_TAG="$(SDK_FALLBACK)"; \
@@ -210,14 +221,17 @@ prepare:
 	echo "Project is ready to build. Run 'make' to compile."; \
 	echo "=========================================================="
 
-# Recompile Cg shaders with rsx-cgc (-bin) and regenerate src/cas_shaders.h
-shaders:
-	$(RSX_CGC) -profile rsx_vp -bin -o src/shaders/hd_cas_quad_vp.vp src/shaders/hd_cas_quad_vp.cg
-	$(RSX_CGC) -profile rsx_vp -bin -o src/shaders/sd_cas_quad_vp.vp src/shaders/sd_cas_quad_vp.cg
-	$(RSX_CGC) -profile rsx_fp -O3 -bin -o src/shaders/hd_cas_upscale_fp.fp src/shaders/hd_cas_upscale_fp.cg
-	$(RSX_CGC) -profile rsx_fp -O3 -bin -o src/shaders/hd_box_downscale_fp.fp src/shaders/hd_box_downscale_fp.cg
-	$(RSX_CGC) -profile rsx_fp -O3 -bin -o src/shaders/sd_cas_upscale_fp.fp src/shaders/sd_cas_upscale_fp.cg
-	$(RSX_CGC) -profile rsx_fp -O3 -bin -o src/shaders/sd_box_downscale_fp.fp src/shaders/sd_box_downscale_fp.cg
-	python3 src/shaders/gen_cas_shaders.py src/cas_shaders.h
+$(BUILD)/shaders/%.vp.o: src/shaders/%.cg
+	@mkdir -p $(BUILD)/shaders
+	$(RSX_CGC) -profile rsx_vp -bin -o $(BUILD)/shaders/$*.vp $<
+	$(BIN2S) -a 16 $(BUILD)/shaders/$*.vp | $(PPU_AS) -o $@
+
+$(BUILD)/shaders/%.fp.o: src/shaders/%.cg
+	@mkdir -p $(BUILD)/shaders
+	$(RSX_CGC) -profile rsx_fp -O3 -bin -o $(BUILD)/shaders/$*.fp $<
+	$(BIN2S) -a 16 $(BUILD)/shaders/$*.fp | $(PPU_AS) -o $@
+
+# Recompile Cg shaders with rsx-cgc (-bin) and embed them via bin2s
+shaders: $(SHADER_OBJS)
 
 .PHONY: all clean pkg debugpkg check_debug_deps prepare shaders FORCE
